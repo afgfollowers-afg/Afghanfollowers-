@@ -382,6 +382,33 @@ async function dispatchOneOrder(order, dbSnapshot, opts) {
   }
   return result;
 }
+async function reportProviderBalance(prov, orderId) {
+  const escape = (value) => String(value).replace(/[&<>]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[char]);
+  let balance = 'موجودی از پروایدر دریافت نشد';
+  try {
+    const response = await fetch(prov.url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ key: prov.key, action: 'balance' }).toString(),
+      signal: AbortSignal.timeout(3000)
+    });
+    if (response.ok) {
+      const data = await response.json();
+      const amount = String(data?.balance ?? '').trim();
+      const currency = String(data?.currency ?? '').trim();
+      if (!data?.error && /^[+-]?\d{1,18}(?:\.\d{1,12})?$/.test(amount)) {
+        balance = '<code>' + amount + (/^[a-z]{3}$/i.test(currency) ? ' ' + currency.toUpperCase() : '') + '</code>';
+      }
+    }
+  } catch (_) {
+    // A failed balance lookup must not change the order outcome.
+  }
+  await notifyAdminBot('💳 <b>موجودی پروایدر پس از سفارش</b>\n'
+    + '📦 سفارش #' + escape(orderId) + '\n'
+    + '🏷 ' + escape(String(prov.name || prov.id || 'پروایدر').slice(0, 120)) + '\n'
+    + 'موجودی: ' + balance);
+}
+
 async function dispatchOneOrderCore(order, dbSnapshot, opts) {
   opts = opts || {};
   const providers = (dbSnapshot && dbSnapshot.providers) || [];
@@ -467,6 +494,7 @@ async function dispatchOneOrderCore(order, dbSnapshot, opts) {
         headers: dbHeaders(),
         body: JSON.stringify({ smm_orders: [claimed], smm_ts: Date.now() })
       });
+      await reportProviderBalance(prov, claimed.id).catch(() => {});
       return { ok: true, provOrderId: result.order };
     }
     return { ok: false, error: result.error || 'No order id returned', rawResponse: result };
