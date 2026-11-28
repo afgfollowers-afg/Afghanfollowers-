@@ -88,6 +88,39 @@
 }
 
 @media(max-width:600px){
+  .admin-panel #pg-services .sec{overflow:visible;}
+  .admin-panel #svcs-tbl [data-cat]{flex-wrap:wrap;}
+  .admin-panel #svcs-tbl [data-cat] > span:first-child{
+    flex:1 0 100%!important;min-width:0;overflow-wrap:anywhere;
+  }
+  .admin-panel #svcs-tbl .cat-section :is(table,thead,thead tr,tbody){display:block;width:100%;}
+  .admin-panel #svcs-tbl .cat-section th:not(:first-child){display:none;}
+  .admin-panel #svcs-tbl .cat-section th:first-child{
+    display:flex;align-items:center;gap:8px;width:auto!important;
+  }
+  .admin-panel #svcs-tbl .cat-section th:first-child::after{content:"Select category";}
+  .admin-panel #svcs-tbl .cat-section tbody tr{
+    display:grid;grid-template-columns:auto auto minmax(0,1fr) minmax(0,1fr);
+    align-items:center;gap:8px 10px;padding:12px;margin:6px 0;
+    border:1px solid var(--bd);border-radius:10px;
+  }
+  .admin-panel #svcs-tbl .cat-section td{
+    min-width:0;padding:0;border:0;overflow-wrap:anywhere;
+  }
+  .admin-panel #svcs-tbl .cat-section td:nth-child(3){grid-column:span 2;}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(4){grid-column:1/-1;max-width:none!important;}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(n+5){grid-column:span 2;}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(n+5):nth-child(-n+9)::before{
+    display:block;margin-bottom:4px;font-size:11px;font-weight:600;color:var(--mt);
+  }
+  .admin-panel #svcs-tbl .cat-section td:nth-child(5)::before{content:"Provider Rate/K";}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(6)::before{content:"Your Price/K";}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(7)::before{content:"Min";}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(8)::before{content:"Max";}
+  .admin-panel #svcs-tbl .cat-section td:nth-child(9)::before{content:"Status";}
+  .admin-panel #svcs-tbl .cat-section td:last-child{text-align:right;}
+  .admin-panel #svcs-tbl .cat-section input[type="number"]{font-size:16px!important;}
+
   .admin-panel .page [style*="grid-template-columns"],
   .admin-panel .md [style*="grid-template-columns"]{grid-template-columns:minmax(0,1fr)!important;}
   .admin-panel #pg-refunds .tw table{min-width:0;}
