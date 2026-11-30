@@ -847,9 +847,23 @@ th{font-size:10px;}
               <option value="provider">By Provider</option>
             </select>
             <button class="btn btn-p btn-sm" onclick="applyPriceEdit()">Apply</button>
-            <button class="btn btn-g btn-sm" onclick="syncPrices()">🔄 Sync</button>
           </div>
           <div style="font-size:11px;color:var(--mt);margin-top:5px" id="price-edit-preview"></div>
+        </div>
+        <div class="card" style="padding:12px;margin-bottom:12px">
+          <strong>Provider price sync</strong>
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:8px 0">
+            <button type="button" class="btn btn-g btn-sm" id="provider-price-now" onclick="syncPrices()" disabled>Sync provider prices now</button>
+            <label style="display:flex;align-items:center;gap:6px">
+              <input id="provider-price-auto" type="checkbox" onchange="saveProviderPriceSync(this)" disabled>
+              Auto-sync daily
+            </label>
+          </div>
+          <div id="provider-price-status" role="status" style="font-size:12px;color:var(--mt)"></div>
+          <details style="margin-top:8px">
+            <summary>Price change history</summary>
+            <ul id="provider-price-history" style="font-size:12px;padding:8px 0 0 18px;overflow-wrap:anywhere"></ul>
+          </details>
         </div>
         <!-- Toolbar -->
         <div style="display:flex;flex-wrap:wrap;gap:7px;margin-bottom:12px">
@@ -2299,7 +2313,7 @@ var DB_CLIENT_KEY='18cc92b1c20ab7712fb4e1af98f08aea5962cd4e4b496955d7606891c6823
       // lives in every public page's source). place-order now checks the
       // caller owns the order it's dispatching unless the token is admin
       // (see api/place-order.js) — approveFreeLikes() needs this too.
-      if(url.indexOf('/api/db')===0||url.indexOf('/api/api-proxy')===0||url.indexOf('/api/place-order')===0){
+      if(url.indexOf('/api/db')===0||url.indexOf('/api/api-proxy')===0||url.indexOf('/api/place-order')===0||url.indexOf('/api/sync-orders?job=provider-prices')===0){
         try{
           var asess=JSON.parse(localStorage.getItem('smm_admin_session')||'{}');
           if(asess.token) opts.headers=Object.assign({},opts.headers,{'Authorization':'Bearer '+asess.token});
@@ -2756,7 +2770,7 @@ function go(pg,el){
   if(pg==='dashboard') initDash();
   else if(pg==='users') rUsers(getRealUsers());
   else if(pg==='orders'){rOrders(getRealOrders());rRefVisitQueue();rStuckOrders();}
-  else if(pg==='services') rSvcs();
+  else if(pg==='services'){rSvcs();loadProviderPriceSync();}
   else if(pg==='announcements') rAnnouncements();
   else if(pg==='blog') rBlog();
   else if(pg==='emailauto') eaInit();
@@ -4653,27 +4667,80 @@ function syncServicesToPanel(svcs,forceRebuild){
   toast('✅ Synced '+active.length+' services to panel','s');notifyPanel();
 }
 
-function syncPrices(){
-  var svcs=getServices();
-  if(!svcs.length){toast('No services to sync','w');return;}
-  var updated=0;
-  svcs.forEach(function(s){
-    if(!s.provId||!s.svcId) return;
-    var p=provs.find(function(x){return x.id===s.provId;});
-    if(!p||!p.services) return;
-    var ps=p.services.find(function(x){return String(x.service)===String(s.svcId);});
-    if(!ps) return;
-    var newRate=parseFloat((parseFloat(ps.rate||0)*(1+(p.margin||20)/100)).toFixed(4));
-    if(newRate!==s.myRate){s.myRate=newRate;s.price=newRate;updated++;}
+async function providerPriceRequest(url, body){
+  var response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  var result=await response.json();
+  if(!response.ok||!result.ok) throw new Error(result.error||'Provider price sync failed');
+  return result;
+}
+
+function showProviderPriceSync(result){
+  var automatic=document.getElementById('provider-price-auto');
+  automatic.checked=result.automatic;
+  automatic.disabled=!result.available&&!result.automatic;
+  var run=result.lastRun;
+  var status=run
+    ? new Date(run.at).toLocaleString()+' · '+run.mode+' · '+run.changed+' prices updated'
+    : 'Sync uses live provider rates and keeps each service’s current markup percentage.';
+  if(run&&run.failed.length) status+=' · Could not read prices from '+run.failed.join(', ');
+  if(!result.available) status+=' · Daily sync is unavailable until Redis and CRON_SECRET are configured.';
+  document.getElementById('provider-price-status').textContent=status;
+  var history=document.getElementById('provider-price-history');
+  var items=document.createDocumentFragment();
+  var money=function(value){return value==null?'—':'$'+value;};
+  result.history.forEach(function(change){
+    var item=document.createElement('li');
+    item.style.marginBottom='6px';
+    item.textContent=new Date(change.at).toLocaleString()+' · '+change.mode+' · '+change.name
+      +(change.provider?' ('+change.provider+')':'')+' · Provider '+money(change.previousRate)+' → '+money(change.rate)
+      +' · Sale '+money(change.previousPrice)+' → '+money(change.price);
+    items.appendChild(item);
   });
-  if(updated){
-    saveServices(svcs);
-    syncServicesToPanel(svcs);
-    rSvcs();
-    toast('✅ Updated '+updated+' prices from provider!','s');
-  } else {
-    toast('All prices are up to date','s');
+  history.replaceChildren(items);
+  if(!result.history.length) history.textContent='No price changes recorded yet.';
+}
+
+var providerPriceBusy=false;
+async function updateProviderPriceSync(task){
+  if(providerPriceBusy) return;
+  providerPriceBusy=true;
+  var button=document.getElementById('provider-price-now');
+  var automatic=document.getElementById('provider-price-auto');
+  var wasDisabled=automatic.disabled;
+  button.disabled=true;
+  automatic.disabled=true;
+  try{
+    showProviderPriceSync(await task());
+  }catch(error){
+    automatic.disabled=wasDisabled;
+    document.getElementById('provider-price-status').textContent=error.message;
+    toast(error.message,'e');
+  }finally{
+    providerPriceBusy=false;
+    button.disabled=false;
   }
+}
+
+function loadProviderPriceSync(){
+  return updateProviderPriceSync(function(){
+    return providerPriceRequest('/api/db',{action:'provider_price_status'});
+  });
+}
+
+function saveProviderPriceSync(input){
+  var enabled=input.checked;
+  input.checked=!enabled;
+  return updateProviderPriceSync(function(){
+    return providerPriceRequest('/api/db',{action:'provider_price_settings',automatic:enabled});
+  });
+}
+
+function syncPrices(){
+  return updateProviderPriceSync(async function(){
+    var result=await providerPriceRequest('/api/sync-orders?job=provider-prices',{});
+    pullFromServer();
+    return result;
+  });
 }
 
 // ── BULK EDITOR ──

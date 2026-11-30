@@ -1,3 +1,5 @@
+const { randomUUID } = require('node:crypto');
+const { priceUpdates } = require('./_provider-prices');
 // Vercel Serverless Function — Real persistent cross-device sync via JSONBin.io
 // Uses TWO bins (JSONBin free plan caps each record at 100KB):
 //  - Main bin (JSONBIN_BIN_ID): smm_users, smm_orders, smm_tickets
@@ -141,6 +143,67 @@ async function writeBin(binId, record) {
   const text = await r.text();
   if (!r.ok) return { ok: false, status: r.status, raw: text.slice(0, 300) };
   return { ok: true };
+}
+
+// Price updates and normal catalog writes share the same lock on Redis.
+async function withCatalogWrite(task) {
+  if (!KV_ENABLED) return task();
+  const key = KV_SVC_KEY + ':write';
+  const owner = randomUUID();
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const lock = await claimSupportRequest(key, owner, 30);
+    if (!lock.ok) break;
+    if (lock.claimed) {
+      try { return await task(); }
+      finally { await releaseSupportRequest(key, owner); }
+    }
+    await new Promise(resolve => setTimeout(resolve, 120));
+  }
+  return { status: 409, body: { ok: false, error: 'Service catalog is busy. Try again.' } };
+}
+
+async function providerPriceAction(req, body) {
+  const auth = getAuth(req);
+  if (!auth || auth.role !== 'admin' || (body.action === 'provider_price_apply' && auth.sub !== 'service')) {
+    return { status: 403, body: { ok: false, error: 'Admin login required' } };
+  }
+  if (!SVC_BIN_ID) return { status: 503, body: { ok: false, error: 'Service catalog is not configured' } };
+  const available = !!(KV_ENABLED && process.env.CRON_SECRET);
+  const operation = async () => {
+    const latest = await readBin(SVC_BIN_ID);
+    if (!latest.ok) return { status: 502, body: { ok: false, error: 'Could not read the service catalog' } };
+    const record = latest.record;
+    const config = record.provider_price_sync || {};
+    const history = record.provider_price_audit_gz ? base64ToObj(record.provider_price_audit_gz) : [];
+    const status = () => ({ ok: true, available, automatic: config.automatic === true, lastRun: config.lastRun, history });
+    if (body.action === 'provider_price_status') return { status: 200, body: status() };
+    if (body.action === 'provider_price_settings') {
+      if (body.automatic === true && !available) {
+        return { status: 409, body: { ok: false, error: 'Automatic sync requires Redis and CRON_SECRET in production' } };
+      }
+      config.automatic = body.automatic === true;
+    } else {
+      if (body.mode === 'automatic' && config.automatic !== true) return { status: 200, body: { ok: true, skipped: true } };
+      if (config.lastRun?.startedAt > body.startedAt) return { status: 200, body: status() };
+      const catalog = record.svc_gz ? base64ToObj(record.svc_gz) : (record.smm_svc || []);
+      const { rows, changes } = priceUpdates(catalog, body.observations);
+      const run = { at: new Date().toISOString(), startedAt: body.startedAt, mode: body.mode, changed: changes.length, failed: body.failed };
+      config.lastRun = run;
+      if (changes.length) {
+        record.svc_gz = gzipToBase64(rows);
+        delete record.smm_svc;
+        history.unshift(...changes.map(change => ({ ...change, at: run.at, mode: run.mode })));
+        history.length = Math.min(history.length, 1000);
+        record.provider_price_audit_gz = gzipToBase64(history);
+      }
+    }
+    record.provider_price_sync = config;
+    const saved = await writeBin(SVC_BIN_ID, record);
+    return saved.ok
+      ? { status: 200, body: status() }
+      : { status: 502, body: { ok: false, error: 'Could not save provider prices' } };
+  };
+  return body.action === 'provider_price_status' ? operation() : withCatalogWrite(operation);
 }
 
 // Delivery runs only after the wallet and outbox have been persisted. Read the
@@ -765,13 +828,27 @@ module.exports = async (req, res) => {
         return res.status(200).json({ ok: true, counted: true, total: log.length, qualified });
       }
 
+      if (['provider_price_status', 'provider_price_settings', 'provider_price_apply'].includes(body.action)) {
+        const outcome = await providerPriceAction(req, body);
+        return res.status(outcome.status).json(outcome.body);
+      }
+
       if (body.smm_svc && Array.isArray(body.smm_svc)) {
         if (!SVC_BIN_ID) {
           return res.status(200).json({ diag: 'NO_SVC_BIN_CONFIGURED', error: 'Set JSONBIN_SVC_BIN_ID env var.' });
         }
         const gz = gzipToBase64(body.smm_svc);
-        const w = await writeBin(SVC_BIN_ID, { svc_gz: gz });
-        if (!w.ok) return res.status(200).json({ diag: 'PUT_SVC_FAILED', jsonbinStatus: w.status, jsonbinBodyRaw: w.raw, compressedSizeKB: Math.round(gz.length / 1024) });
+        const outcome = await withCatalogWrite(async () => {
+          const latest = await readBin(SVC_BIN_ID);
+          if (!latest.ok) return { status: 502, body: { ok: false, error: 'Could not read the service catalog' } };
+          const record = latest.record;
+          record.svc_gz = gz;
+          delete record.smm_svc;
+          const w = await writeBin(SVC_BIN_ID, record);
+          if (!w.ok) return { status: 502, body: { ok: false, diag: 'PUT_SVC_FAILED', jsonbinStatus: w.status } };
+          return { status: 200 };
+        });
+        if (outcome.body) return res.status(outcome.status).json(outcome.body);
         const onlyServices = !body.smm_users && !body.smm_orders && !body.smm_tickets && !body.smm_panel_cat_order;
         if (onlyServices) {
           return res.status(200).json({ ok: true, services: body.smm_svc.length, compressedSizeKB: Math.round(gz.length / 1024) });
