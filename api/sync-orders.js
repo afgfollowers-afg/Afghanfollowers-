@@ -14,6 +14,8 @@
 //     slot left to give either of these their own schedule.
 
 const SITE = 'https://www.afghanfollowers.online';
+const { getAuth } = require('./_auth');
+const { positiveRate } = require('./_provider-prices');
 const { resolveOrderProvider } = require('./_order-provider');
 const { dbHeaders, DB_SERVICE_KEY, API_BASE, fetchInternal, logSystemError, notifyAdminBot, resolveAdminBot } = require('./_dbkey');
 const { dispatchFingerprint, isPermanentDispatchError, sameFailure, dispatchAlertKey } = require('./_dispatch-errors');
@@ -140,6 +142,20 @@ module.exports = async (req, res) => {
   if (req.query && req.query.job === 'balance-report') {
     const result = await runBalanceReportJob({ force: true }).catch(e => ({ ok: false, error: e.message }));
     return res.status(200).json(result);
+  }
+
+  if (req.query?.job === 'provider-prices') {
+    const scheduled = req.method === 'GET' && process.env.CRON_SECRET
+      && req.headers.authorization === 'Bearer ' + process.env.CRON_SECRET;
+    if (!scheduled && (req.method !== 'POST' || getAuth(req)?.role !== 'admin')) {
+      return res.status(403).json({ ok: false, error: 'Admin login required' });
+    }
+    try {
+      const result = await runProviderPriceSync(scheduled ? 'automatic' : 'manual');
+      return res.status(result.ok ? 200 : 502).json(result);
+    } catch (_) {
+      return res.status(502).json({ ok: false, error: 'Could not synchronize provider prices' });
+    }
   }
 
   if (req.query && req.query.job === 'provider-scan') {
@@ -1830,6 +1846,64 @@ async function fetchProviderServices(url, key) {
   } catch (e) {
     return { services: null, ms: Date.now() - t0, err: e.message || 'error' };
   }
+}
+
+async function runProviderPriceSync(mode) {
+  const callDb = async (body) => {
+    const response = await fetchInternal(API_BASE + '/api/db', {
+      method: 'POST', headers: dbHeaders(), body: JSON.stringify(body)
+    });
+    const result = await response.json();
+    if (!response.ok || !result.ok) throw new Error('Service catalog operation failed');
+    return result;
+  };
+
+  if (mode === 'automatic') {
+    const config = await callDb({ action: 'provider_price_status' });
+    if (!config.automatic || !config.available) return { ok: true, skipped: true };
+  }
+
+  const startedAt = Date.now();
+  const response = await fetchInternal(API_BASE + '/api/db', { headers: dbHeaders() });
+  const db = await response.json();
+  if (!response.ok || db.error || db.diag || !Array.isArray(db.smm_svc)) {
+    throw new Error('Could not read the service catalog');
+  }
+  const imported = new Map();
+  for (const row of db.smm_svc) {
+    if (!row[5] || !row[1]) continue;
+    const providerId = String(row[5]);
+    if (!imported.has(providerId)) imported.set(providerId, new Set());
+    imported.get(providerId).add(String(row[1]));
+  }
+  const providers = db.smm_providers || [];
+  const observations = [];
+  const failed = [];
+  await Promise.all([...imported].map(async ([providerId, serviceIds]) => {
+    const provider = resolveOrderProvider(providers, providerId);
+    const name = String(provider?.name || providerId).slice(0, 100);
+    if (!provider?.url || !provider.key) {
+      failed.push(name);
+      return;
+    }
+    const { services } = await fetchProviderServices(provider.url, provider.key);
+    if (!services) {
+      failed.push(name);
+      return;
+    }
+    const configuredMargin = Number(provider.margin ?? 20);
+    const markup = Number.isFinite(configuredMargin) ? configuredMargin : 20;
+    let matched = 0;
+    for (const service of services) {
+      const serviceId = String(service?.service ?? service?.id ?? '');
+      const rate = positiveRate(service?.rate);
+      if (!serviceIds.has(serviceId) || !rate) continue;
+      observations.push([providerId, serviceId, rate, markup]);
+      matched++;
+    }
+    if (!matched) failed.push(name);
+  }));
+  return callDb({ action: 'provider_price_apply', mode, startedAt, observations, failed });
 }
 
 function medianPrice(services, filterByIds) {
