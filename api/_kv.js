@@ -87,5 +87,38 @@ async function kvForget(key) {
   } catch (_) { /* existing reservation expires naturally */ }
 }
 
-module.exports = { KV_ENABLED, KV_URL, kvGet, kvSet, kvClaim, kvRelease, kvForget, KV_MAIN_KEY, KV_SVC_KEY };
+const PRESENCE_KEY = 'panel:recent-accounts';
+const PRESENCE_WINDOW_MS = 5 * 60 * 1000;
+
+async function presenceCommand(command) {
+  if (!KV_ENABLED) throw new Error('Presence storage is unavailable');
+  const response = await fetch(KV_URL, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + KV_TOKEN, 'Content-Type': 'application/json' },
+    body: JSON.stringify(command),
+    signal: AbortSignal.timeout(1500)
+  });
+  const result = await response.json();
+  if (!response.ok || result.error) throw new Error('Presence storage is unavailable');
+  return result.result;
+}
+
+async function notePresence(auth) {
+  const now = Date.now();
+  const member = JSON.stringify([auth.role, String(auth.sub)]);
+  const update = "redis.call('zremrangebyscore',KEYS[1],'-inf',ARGV[1]); redis.call('zadd',KEYS[1],ARGV[2],ARGV[3]); return redis.call('expire',KEYS[1],600)";
+  await presenceCommand(['EVAL', update, 1, PRESENCE_KEY, now - PRESENCE_WINDOW_MS, now, member]);
+}
+
+async function readPresence() {
+  const entries = await presenceCommand(['ZRANGE', PRESENCE_KEY, '+inf', Date.now() - PRESENCE_WINDOW_MS, 'BYSCORE', 'REV', 'WITHSCORES']);
+  const accounts = [];
+  for (let i = 0; i < entries.length; i += 2) {
+    const [role, id] = JSON.parse(entries[i]);
+    accounts.push({ role, id, seenAt: Number(entries[i + 1]) });
+  }
+  return accounts;
+}
+
+module.exports = { KV_ENABLED, KV_URL, kvGet, kvSet, kvClaim, kvRelease, kvForget, KV_MAIN_KEY, KV_SVC_KEY, notePresence, readPresence, PRESENCE_WINDOW_MS };
 

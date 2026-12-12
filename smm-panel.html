@@ -1429,6 +1429,11 @@ var _AUTH_TOKEN_PATHS=['/api/db','/api/paypal-verify','/api/place-order'];
         if(sess.token) opts.headers=Object.assign({},opts.headers||{},{'Authorization':'Bearer '+sess.token});
       }catch(e){}
     }
+    if(typeof url==='string' && /^\/api\/db(?:\?|$)/.test(url) &&
+        opts && (!opts.method || opts.method==='GET') && opts.headers && opts.headers.Authorization &&
+        document.visibilityState==='visible'){
+      opts.headers['x-panel-visible']='1';
+    }
     return _fetch(url,opts);
   };
 })();

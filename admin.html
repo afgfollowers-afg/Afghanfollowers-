@@ -674,6 +674,7 @@ th{font-size:10px;}
     <div class="sb-sec">Support</div>
     <div class="ni" data-label="Tickets" onclick="go('tickets',this)"><svg class="ni-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span class="ni-label">Tickets</span><span class="nbg" id="nb-t">5</span></div>
     <div class="sb-sec">System</div>
+    <div class="ni" data-label="Security" onclick="go('security',this)"><svg class="ni-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s7-4 7-11V5l-7-3-7 3v6c0 7 7 11 7 11z"/><path d="m9 12 2 2 4-4"/></svg><span class="ni-label">Security</span></div>
     <div class="ni" data-label="Alerts" onclick="go('alerts',this)"><svg class="ni-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg><span class="ni-label">System Alerts</span><span class="nbg" id="nb-al" style="display:none">0</span></div>
     <div class="ni" data-label="Provider Intel" onclick="go('provider-intel',this)"><svg class="ni-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/><line x1="11" y1="8" x2="11" y2="14"/><line x1="8" y1="11" x2="14" y2="11"/></svg><span class="ni-label">Provider Intel</span></div>
     <div class="sb-sec">Config</div>
@@ -1393,6 +1394,22 @@ th{font-size:10px;}
     </div>
 
     <!-- SYSTEM ALERTS -->
+    <div class="page" id="pg-security">
+      <div class="sec" style="padding:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+          <h2 style="font-size:17px">Online accounts</h2>
+          <button type="button" class="btn btn-g btn-sm" onclick="loadSecurityActivity()">Refresh</button>
+        </div>
+        <p id="security-status" role="status" style="color:var(--mt);margin:8px 0"></p>
+        <div id="security-online" style="display:grid;gap:8px;overflow-wrap:anywhere"></div>
+      </div>
+      <div class="sec" style="padding:14px">
+        <h2 style="font-size:17px;margin-bottom:8px">Admin login activity</h2>
+        <p id="security-credential-change" style="color:var(--mt);margin-bottom:10px"></p>
+        <div id="security-logins" style="display:grid;gap:8px;overflow-wrap:anywhere"></div>
+      </div>
+    </div>
+
     <div class="page" id="pg-alerts">
       <div class="sec">
         <div class="sec-h">
@@ -1753,6 +1770,7 @@ th{font-size:10px;}
       <div class="mob-sheet-item" onclick="go('blog',null);closeMobSheet()"><span class="mob-sheet-item-ico">📝</span>Blog</div>
       <div class="mob-sheet-item" onclick="go('emailauto',null);closeMobSheet()"><span class="mob-sheet-item-ico">📧</span>Email Auto</div>
       <div class="mob-sheet-item" onclick="go('invites',null);closeMobSheet()"><span class="mob-sheet-item-ico">🎁</span>Invites</div>
+      <div class="mob-sheet-item" onclick="go('security',null);closeMobSheet()"><span class="mob-sheet-item-ico">🔒</span>Security</div>
       <div class="mob-sheet-item" onclick="go('alerts',null);closeMobSheet()"><span class="mob-sheet-item-ico">⚠️</span>Alerts</div>
       <div class="mob-sheet-item" onclick="om('m-add-user');closeMobSheet()"><span class="mob-sheet-item-ico">➕</span>Add User</div>
       <div class="mob-sheet-item" onclick="om('m-add-bal');closeMobSheet()"><span class="mob-sheet-item-ico">💰</span>Add Balance</div>
@@ -2320,6 +2338,11 @@ var DB_CLIENT_KEY='18cc92b1c20ab7712fb4e1af98f08aea5962cd4e4b496955d7606891c6823
         }catch(e){}
       }
     }
+    if(typeof url==='string' && /^\/api\/db(?:\?|$)/.test(url) &&
+        opts && (!opts.method || opts.method==='GET') && opts.headers && opts.headers.Authorization &&
+        document.visibilityState==='visible'){
+      opts.headers['x-panel-visible']='1';
+    }
     return _fetch(url,opts);
   };
 })();
@@ -2744,7 +2767,7 @@ function rRefunds(){
 }
 
 // ═══ NAV ═══
-var heads={dashboard:'Dashboard',users:'Users',orders:'Orders',services:'Services',announcements:'Announcements',blog:'Blog',emailauto:'Email Automation',invites:'User Invite Status',payments:'Payments',refunds:'Refunds',wallets:'Wallets',withdrawals:'Withdrawals','guest-orders':'Guest Orders',tickets:'Tickets',alerts:'System Alerts','provider-intel':'Provider Intelligence',settings:'Settings'};
+var heads={dashboard:'Dashboard',users:'Users',orders:'Orders',services:'Services',announcements:'Announcements',blog:'Blog',emailauto:'Email Automation',invites:'User Invite Status',payments:'Payments',refunds:'Refunds',wallets:'Wallets',withdrawals:'Withdrawals','guest-orders':'Guest Orders',tickets:'Tickets',alerts:'System Alerts',security:'Security','provider-intel':'Provider Intelligence',settings:'Settings'};
 function go(pg,el){
   // Hide all pages
   document.querySelectorAll('.page').forEach(function(p){p.classList.remove('on');});
@@ -2782,10 +2805,77 @@ function go(pg,el){
   else if(pg==='guest-orders') renderGuestOrders();
   else if(pg==='tickets') rTickets(getRealTickets());
   else if(pg==='alerts') rAlerts(getRealAlerts());
+  else if(pg==='security') loadSecurityActivity();
   else if(pg==='provider-intel') piInitPage();
   else if(pg==='settings') initSettings();
   closeSb();
 }
+function securityTime(ts){
+  return ts ? new Date(ts).toLocaleString() : 'Unknown time';
+}
+
+function renderSecurityRows(id, rows, empty){
+  var container=document.getElementById(id);
+  var fragment=document.createDocumentFragment();
+  rows.forEach(function(row){
+    var card=document.createElement('div');
+    card.className='card';
+    card.style.padding='10px';
+    var title=document.createElement('strong');
+    title.textContent=row.title;
+    var detail=document.createElement('div');
+    detail.style.color='var(--mt)';
+    detail.style.marginTop='4px';
+    detail.textContent=row.detail;
+    card.append(title,detail);
+    fragment.append(card);
+  });
+  container.replaceChildren(fragment);
+  if(!rows.length) container.textContent=empty;
+}
+
+var securityLoading=false;
+async function loadSecurityActivity(){
+  if(securityLoading) return;
+  securityLoading=true;
+  var status=document.getElementById('security-status');
+  try{
+    var response=await fetch('/api/db?diag=admin-audit',{cache:'no-store'});
+    var data=await response.json();
+    if(!response.ok||!data.ok) throw new Error(data.error||'Could not load security activity');
+    var online=data.online;
+    status.textContent=online
+      ? online.length+' active in the last '+data.windowMinutes+' minutes'
+      : 'Online activity is temporarily unavailable.';
+    renderSecurityRows('security-online',(online||[]).map(function(account){
+      return {
+        title:account.name,
+        detail:(account.role==='admin'?'Admin':'Customer')+' · Last active '+securityTime(account.seenAt)
+      };
+    }),online?'No accounts active in this period.':'');
+    document.getElementById('security-credential-change').textContent=data.adminCredsChangedAt
+      ? 'Admin credentials last changed '+securityTime(data.adminCredsChangedAt)
+      : 'No admin credential change recorded.';
+    renderSecurityRows('security-logins',data.log.map(function(entry){
+      return {
+        title:(entry.ok?'Successful':'Failed')+' · '+(entry.username||'Unknown account'),
+        detail:[securityTime(entry.ts),entry.reason,entry.ip,entry.device,entry.verified?'':'Legacy record · unverified'].filter(Boolean).join(' · ')
+      };
+    }),'No login activity recorded.');
+  }catch(error){
+    status.textContent=error.message;
+    document.getElementById('security-credential-change').textContent='';
+    document.getElementById('security-online').replaceChildren();
+    document.getElementById('security-logins').replaceChildren();
+  }finally{
+    securityLoading=false;
+  }
+}
+
+setInterval(function(){
+  if(document.visibilityState==='visible' && document.getElementById('pg-security').classList.contains('on')) loadSecurityActivity();
+},30000);
+
 function syncBn(pg){} // handled by go()
 function toggleSb(){var s=document.getElementById('sb');s.classList.toggle('open');document.getElementById('mov').classList.toggle('open');}
 function closeSb(){document.getElementById('sb').classList.remove('open');document.getElementById('mov').classList.remove('open');}
