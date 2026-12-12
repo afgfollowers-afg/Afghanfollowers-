@@ -15,7 +15,7 @@ const { appendSystemAlert } = require('./_alert-dedupe');
 const { settleRefunds, deliverRefundNotifications } = require('./_refunds');
 const { DB_SERVICE_KEY } = require('./_dbkey');
 const { getAuth, diagnoseAuth, AUTH_CONFIGURED, SECRET_FINGERPRINT } = require('./_auth');
-const { KV_ENABLED, kvGet, kvSet, KV_MAIN_KEY, KV_SVC_KEY } = require('./_kv');
+const { KV_ENABLED, kvGet, kvSet, KV_MAIN_KEY, KV_SVC_KEY, notePresence, readPresence, PRESENCE_WINDOW_MS } = require('./_kv');
 const AGENT_SECRET = process.env.AGENT_SECRET;
 
 // Refund credits are server-issued alongside an accepted order cancellation.
@@ -385,45 +385,46 @@ module.exports = async (req, res) => {
     return res.status(200).json({ diag: 'balances', ok: true, userCount: report.length, users: report });
   }
 
-  // ?diag=admin-audit — read-only security snapshot for "did someone get into
-  // the admin panel?". Placed before the x-db-key gate so the owner can open
-  // it straight from a browser. Deliberately NEVER returns the admin password
-  // hash/salt or any customer password — only: the current admin username,
-  // whether/when the admin credential last changed (and from/to which
-  // username), the recent admin-login attempts (success + failure, with IP),
-  // and recent sign-ups. This is exactly the trail needed to spot a takeover.
-  if (req.query && req.query.diag === 'admin-audit') {
-    if (!STORE_CONFIGURED) return res.status(200).json({ diag: 'admin-audit', ok: false, error: 'not configured' });
-    let rec;
+  // Security data is private even when the client database key is public.
+  if (req.query?.diag === 'admin-audit') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (req.method !== 'GET') return res.status(405).json({ ok: false, error: 'Method not allowed' });
+    const auth = getAuth(req);
+    if (auth?.role !== 'admin') return res.status(403).json({ ok: false, error: 'Admin login required' });
+    if (!STORE_CONFIGURED) return res.status(503).json({ ok: false, error: 'Database is unavailable' });
     try {
-      const probe = await readBin(BIN_ID);
-      if (!probe.ok) return res.status(200).json({ diag: 'admin-audit', ok: false, status: probe.status });
-      rec = probe.record;
-    } catch (err) {
-      return res.status(200).json({ diag: 'admin-audit', ok: false, error: err.message });
+      const [probe, presence] = await Promise.all([
+        readBin(BIN_ID),
+        readPresence().catch(() => null)
+      ]);
+      if (!probe.ok) throw new Error('Database is unavailable');
+      const rec = probe.record;
+      const users = new Map((rec.smm_users || []).map(user => [String(user.id), user]));
+      const online = presence?.flatMap(account => {
+        if (account.role === 'admin') {
+          return account.id === rec.smm_admin_creds?.username ? [{ ...account, name: account.id }] : [];
+        }
+        const user = users.get(account.id);
+        return user ? [{ ...account, name: user.email || user.fname || account.id }] : [];
+      }) ?? null;
+      const fresh = Array.isArray(rec.smm_security_login_log) ? rec.smm_security_login_log : [];
+      const legacy = Array.isArray(rec.smm_admin_login_log) ? rec.smm_admin_login_log : [];
+      const log = fresh.map(entry => ({ entry, verified: true }))
+        .concat(legacy.map(entry => ({ entry, verified: false })));
+      return res.status(200).json({
+        ok: true, online, windowMinutes: PRESENCE_WINDOW_MS / 60000,
+        adminCredsChangedAt: rec.smm_admin_creds_changed_at || null,
+        log: log.filter(({ entry }) => entry && typeof entry.ok === 'boolean').slice(0, 100).map(({ entry, verified }) => ({
+          ok: entry.ok, ts: Number(entry.ts) || null, verified,
+          reason: String(entry.reason || '').slice(0, 80),
+          username: String(entry.username || '').slice(0, 120),
+          ip: String(entry.ip || '').slice(0, 64),
+          device: String(entry.device || entry.ua || '').slice(0, 160)
+        }))
+      });
+    } catch (_) {
+      return res.status(502).json({ ok: false, error: 'Could not load security activity' });
     }
-    const creds = rec.smm_admin_creds || null;
-    const loginLog = Array.isArray(rec.smm_admin_login_log) ? rec.smm_admin_login_log : [];
-    const now = Date.now();
-    const users = Array.isArray(rec.smm_users) ? rec.smm_users : [];
-    const recentSignups = users
-      .filter(u => { const t = Date.parse(u.joined); return !isNaN(t) && (now - t) < 5 * 24 * 3600 * 1000; })
-      .map(u => ({ id: u.id, fname: u.fname || null, email: u.email || null, joined: u.joined, status: u.status || null }))
-      .slice(0, 50);
-    return res.status(200).json({
-      diag: 'admin-audit', ok: true,
-      authConfigured: AUTH_CONFIGURED,
-      adminUsername: creds ? (creds.username || null) : null,
-      adminCredsConfigured: !!(creds && creds.username && creds.password),
-      adminCredsChangedAt: rec.smm_admin_creds_changed_at || null,
-      adminCredsChangeLog: Array.isArray(rec.smm_admin_creds_change_log) ? rec.smm_admin_creds_change_log : [],
-      serverLastWrite: rec.smm_ts || null,
-      loginAttempts: loginLog.length,
-      successfulLoginsRecent: loginLog.filter(e => e && e.ok).slice(0, 20),
-      failedLoginsRecent: loginLog.filter(e => e && !e.ok).slice(0, 20),
-      userCount: users.length,
-      recentSignups
-    });
   }
 
   // ?diag=paypal — read-only PayPal-config health check (browser-openable,
@@ -617,6 +618,10 @@ module.exports = async (req, res) => {
     Object.keys(visitOverrides).forEach(function (k) { visitCounts[k] = visitOverrides[k]; });
     const record = Object.assign({}, main.record);
     delete record.smm_ref_visits;
+    delete record.smm_admin_login_log;
+    delete record.smm_security_login_log;
+    delete record.smm_admin_creds_change_log;
+    delete record.smm_admin_creds_changed_at;
     delete record.smm_refund_notifications; // internal outbox contains private chat IDs
 
     // dbHeaders() (_dbkey.js) mints a short-lived {sub:'service',role:'admin'}
@@ -635,6 +640,10 @@ module.exports = async (req, res) => {
     // "Provider config not found" ever since Track A shipped.
     const _getAuthForGet = AUTH_CONFIGURED ? getAuth(req) : null;
     const isInternalServiceCall = !!(_getAuthForGet && _getAuthForGet.role === 'admin' && _getAuthForGet.sub === 'service');
+    if (KV_ENABLED && !isInternalServiceCall && req.headers['x-panel-visible'] === '1' &&
+        ['user', 'admin'].includes(_getAuthForGet?.role) && _getAuthForGet.sub != null) {
+      await notePresence(_getAuthForGet).catch(() => {});
+    }
     if(!isInternalServiceCall&& !(_getAuthForGet&&_getAuthForGet.role==='admin') && !isAgentRequest && Array.isArray(record.smm_tickets)){
       record.smm_tickets=record.smm_tickets.map(publicTicket);
     }
@@ -1258,14 +1267,11 @@ module.exports = async (req, res) => {
           });
         }
       }
-      // Admin-login audit trail — appended by api/auth.js on every admin-login
-      // attempt (success and failure). Capped to the most recent 100 entries.
-      // Read-only-visible via ?diag=admin-audit below. The panel previously
-      // kept NO record of admin logins at all, so a stolen admin password was
-      // invisible; this is the fix.
-      if (body.smm_admin_login_push && typeof body.smm_admin_login_push === 'object') {
-        const _le = Object.assign({}, body.smm_admin_login_push, { ts: Date.now() });
-        current.smm_admin_login_log = [_le].concat(Array.isArray(current.smm_admin_login_log) ? current.smm_admin_login_log : []).slice(0, 100);
+      // Only the authentication service may append trusted admin login events.
+      const auditAuth = body.smm_admin_login_push ? getAuth(req) : null;
+      if (auditAuth?.role === 'admin' && auditAuth.sub === 'service' && typeof body.smm_admin_login_push === 'object') {
+        const entry = { ...body.smm_admin_login_push, ts: Date.now() };
+        current.smm_security_login_log = [entry].concat(current.smm_security_login_log || []).slice(0, 100);
       }
       // Clearing is admin-only — an anonymous caller shouldn't be able to
       // wipe the admin's only visibility into failures happening elsewhere.
