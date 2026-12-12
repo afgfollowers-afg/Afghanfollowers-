@@ -144,6 +144,8 @@ module.exports = async (req, res) => {
     return res.status(200).json(result);
   }
 
+  if (req.query?.job === 'gift-rewards') return require('./_gift-rewards').giftRewards(req, res);
+
   if (req.query?.job === 'provider-prices') {
     const scheduled = req.method === 'GET' && process.env.CRON_SECRET
       && req.headers.authorization === 'Bearer ' + process.env.CRON_SECRET;
