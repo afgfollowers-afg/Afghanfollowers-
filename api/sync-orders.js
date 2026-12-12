@@ -467,6 +467,13 @@ async function dispatchOneOrderCore(order, dbSnapshot, opts) {
     if (freshOrder.provOrderId || finishedStatuses.includes(freshOrder.status)) {
       return { ok: false, error: 'Already dispatched or finished' };
     }
+    const freeLikeReward = freshOrder.free === true && Number(freshOrder.qty) === 100
+      && ['instagram', 'tiktok'].includes(freshOrder.platform || freshOrder.plat)
+      && /\blikes?\b/i.test(freshOrder.svcName || freshOrder.svc || freshOrder.service || '')
+      && Number.isFinite(Date.parse(freshOrder.approvedAt));
+    if (!(Number(freshOrder.cost) > 0) && !freeLikeReward) {
+      return { ok: false, error: 'Order is missing a valid payment or approved reward' };
+    }
     if (!opts.force && freshOrder.dispatchAttemptedAt && (Date.now() - freshOrder.dispatchAttemptedAt) <= RETRY_AGE_MS) {
       // Another call claimed (or already dispatched) this since our caller's
       // snapshot was taken — back off rather than race it.

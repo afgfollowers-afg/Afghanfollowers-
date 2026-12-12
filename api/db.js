@@ -65,7 +65,7 @@ function sanitizeCustomerUserWrites(incoming, currentUsers, subId) {
       if (t.type === 'withdrawal' || t.type === 'spend') {
         const amt = parseFloat(t.amount) || 0;
         if (amt > 0 && amt <= runningBalance) {
-          runningBalance = parseFloat((runningBalance - amt).toFixed(2));
+          runningBalance = parseFloat((runningBalance - amt).toFixed(t.type === 'spend' ? 4 : 2));
           acceptedTx.push(t);
         }
         return;
@@ -77,7 +77,10 @@ function sanitizeCustomerUserWrites(incoming, currentUsers, subId) {
       transactions: acceptedTx,
       balance: runningBalance,
       role: existing ? existing.role : 'user',
-      status: existing ? existing.status : 'active'
+      status: existing ? existing.status : 'active',
+      freeLikesClaims: existing?.freeLikesClaims || 0,
+      flVisitUnlocks: existing?.flVisitUnlocks || 0,
+      lastClaimAt: existing?.lastClaimAt || null
     }));
   });
   return out;
@@ -746,6 +749,7 @@ module.exports = async (req, res) => {
   }
 
   if (req.method === 'POST') {
+    let walletLock;
     try {
       const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
       if(body.action==='order_support_request'){
@@ -863,6 +867,22 @@ module.exports = async (req, res) => {
           return res.status(200).json({ ok: true, services: body.smm_svc.length, compressedSizeKB: Math.round(gz.length / 1024) });
         }
       }
+
+      const orderActor = Array.isArray(body.smm_orders) ? getAuth(req) : null;
+      if (Array.isArray(body.smm_orders) && !orderActor) {
+        return res.status(401).json({ ok: false, code: 'LOGIN_REQUIRED', error: 'Login required' });
+      }
+      if (KV_ENABLED && orderActor?.role === 'user') {
+        const key = 'wallet-order:' + orderActor.sub;
+        const owner = randomUUID();
+        const lock = await claimSupportRequest(key, owner, 30);
+        if (!lock.ok || !lock.claimed) return res.status(409).json({ ok: false, error: 'Another order request is in progress. Try again.' });
+        walletLock = { key, owner };
+      }
+      const acceptedNewOrders = [];
+      const requiredOrderDebits = [];
+      let acceptedFreeClaim;
+      const insufficientFunds = () => res.status(409).json({ ok: false, code: 'INSUFFICIENT_FUNDS', error: 'Add funds to place an order.' });
 
       const main = await readBin(BIN_ID);
       if (!main.ok) return res.status(200).json({ diag: 'POST_READ_MAIN_FAILED', jsonbinStatus: main.status, jsonbinBodyRaw: main.raw });
@@ -1078,16 +1098,16 @@ module.exports = async (req, res) => {
       // placeOrder() stamps on every new order — immune to a service's
       // display name drifting — falling back to a name match only for
       // legacy orders that predate those fields.
-      function findSvcPrice(svcCatalog, item) {
+      function findSvcRow(svcCatalog, item) {
         if (!Array.isArray(svcCatalog)) return null;
         var row = null;
         if (item && item.svcId !== undefined && item.svcId !== '' && item.provId !== undefined && item.provId !== '') {
           row = svcCatalog.find(function (s) { return Array.isArray(s) && String(s[1]) === String(item.svcId) && String(s[5]) === String(item.provId); });
         }
-        if (!row && item) {
+        else if (item) {
           row = svcCatalog.find(function (s) { return Array.isArray(s) && (s[2] === item.svcName || s[2] === item.service || s[2] === item.svc); });
         }
-        return row ? (parseFloat(row[7]) || 0) : null;
+        return row && row[10] !== 0 ? row : null;
       }
       // Restricts an smm_orders push from a plain customer token (or no/
       // invalid token) to only orders that customer could legitimately have
@@ -1116,51 +1136,59 @@ module.exports = async (req, res) => {
           && !oldTxIds.has(String(t.id)));
         const usedSpends = new Set();
         const out = [];
-        (incoming || []).forEach(function (item) {
-          if (!item || item.id === undefined) return;
+        const seenNewIds = new Set();
+        for (const item of incoming || []) {
+          if (!item || item.id === undefined) continue;
           const existing = currentMap[item.id];
           if (!existing) {
-            if (String(item.userId) !== String(subId)) return;
-            const price = findSvcPrice(svcCatalog, item);
-            // Unknown service -> can't verify a price at all, fail safe by
-            // rejecting rather than trusting an unverifiable claimed cost.
-            if (price === null) return;
-            const qty = parseFloat(item.qty) || 0;
-            const expectedCost = parseFloat(((price * qty) / 1000).toFixed(4));
-            const claimedCost = parseFloat(item.cost) || 0;
-            // Only guards against UNDERpaying — a customer voluntarily
-            // claiming a higher cost than the catalog price harms no one
-            // and isn't what this closes. Tolerance must be relative, not a
-            // flat cent: smm-panel.html's order-cost field displays (and
-            // submits) the value formatted with toPrecision(4) — 4
-            // SIGNIFICANT digits, e.g. a true cost of $119.94 displays as
-            // "$119.9" — while this re-derives the true cost with
-            // .toFixed(4) (4 DECIMAL places). That formatting gap grows
-            // with the order's size (a flat $0.01 epsilon wrongly rejected
-            // every real order above roughly $100, silently — the customer
-            // had already been charged via the matching wallet transaction,
-            // which is validated independently, so the order simply
-            // vanished). 0.5% comfortably covers toPrecision(4)'s worst-case
-            // rounding error (~0.05%) with a wide margin, while still
-            // rejecting the actual underpricing exploit this exists for
-            // (claiming a small fraction of the real price, not a rounding-
-            // sized sliver of it). $0.01 floor keeps tiny orders protected.
-            const tolerance = Math.max(0.01, expectedCost * 0.005);
-            if (!Number.isFinite(claimedCost) || claimedCost < 0 || claimedCost < expectedCost - tolerance) return;
-            if (!['pending', 'processing', 'pending_approval'].includes(item.status)) return;
-            // A newly created paid order must be backed by an accepted debit
-            // in this same request; otherwise cancelling a fabricated unpaid
-            // order later could turn it into free wallet credit.
-            if (claimedCost > 0) {
-              const debit = newSpends.find(t => !usedSpends.has(String(t.id))
-                && Math.abs(Number(t.amount) - claimedCost) < 0.0001);
-              if (!debit) return;
+            if (String(item.userId) !== String(subId) || seenNewIds.has(String(item.id))) continue;
+            const row = findSvcRow(svcCatalog, item);
+            const qty = Number(item.qty);
+            const claimedCost = Number(item.cost);
+            if (!row || !Number.isSafeInteger(qty) || qty < 1 || typeof item.link !== 'string' || !item.link.trim()) continue;
+            const free = item.free === true && item.status === 'pending_approval';
+            if (free) {
+              const platform = item.platform || item.plat;
+              const category = String(row[2]) + ' ' + String(row[3]);
+              const ref = Number(originalUser.id).toString(36).toUpperCase();
+              const inviteAge = 86400000;
+              const acceptedFriends = usersAtRequestStart.filter(user => user && String(user.id) !== String(subId)
+                && user.status === 'active' && String(user.inviteCode || '').toUpperCase() === ref
+                && Date.now() - Date.parse(user.joined) >= inviteAge).length;
+              const need = Math.max(1, Number(main.record.smm_general_settings?.['g-fl-friends']) || 5);
+              const claimed = Math.max(Number(originalUser.freeLikesClaims) || 0, (currentOrders || []).filter(order =>
+                order && order.free === true && String(order.userId) === String(subId)).length);
+              const available = Math.floor(acceptedFriends / need) + (Number(originalUser.flVisitUnlocks) || 0) - claimed;
+              const recentClaim = (currentOrders || []).some(order => order && order.free === true && String(order.userId) === String(subId)
+                && Date.now() - Date.parse(order.date) < inviteAge);
+              if (qty !== 100 || claimedCost !== 0 || !['instagram', 'tiktok'].includes(platform)
+                  || !category.toLowerCase().includes(platform) || !/\blikes?\b/i.test(category)
+                  || available <= 0 || recentClaim || acceptedNewOrders.length) continue;
+            } else {
+              if (item.free || !['pending', 'processing'].includes(item.status)) continue;
+              const price = Number(row[7]);
+              if (!Number.isFinite(price) || price <= 0 || qty < Number(row[8] || 1) || (Number(row[9]) > 0 && qty > Number(row[9]))) continue;
+              const expected = Math.max(0.0001, Number((price * qty / 1000).toFixed(4)));
+              if (!Number.isFinite(claimedCost) || claimedCost <= 0 || claimedCost < expected * 0.9995) continue;
+              const debit = newSpends.find(tx => !usedSpends.has(String(tx.id))
+                && Math.abs(Number(tx.amount) - claimedCost) < 0.0000001);
+              if (!debit) continue;
               usedSpends.add(String(debit.id));
+              requiredOrderDebits.push({ userId: subId, id: String(debit.id) });
             }
-            out.push(item);
-            return;
+            seenNewIds.add(String(item.id));
+            acceptedNewOrders.push(item.id);
+            const order = { ...item, svcId: row[1], provId: row[5], service: row[2], svcName: row[2], svc: row[2],
+              qty, cost: claimedCost, free, startCount: 0, remain: qty, date: new Date().toISOString(),
+              cancel: !free && row[11] === 1, refill: !free && row[12] === 1 };
+            delete order.provOrderId;
+            delete order.approvedAt;
+            delete order.dispatchFailure;
+            if (free) acceptedFreeClaim = order;
+            out.push(order);
+            continue;
           }
-          if (String(existing.userId) !== String(subId)) return; // not this customer's order
+          if (String(existing.userId) !== String(subId)) continue; // not this customer's order
           const next = Object.assign({}, existing);
           if (item.status === 'cancelled' && FINISHED.indexOf(existing.status) === -1
               && existing.cancel === true && !existing.provOrderId && !existing.dispatchAttemptedAt) {
@@ -1170,7 +1198,7 @@ module.exports = async (req, res) => {
             next.refillRequested = true;
           }
           out.push(next);
-        });
+        }
         return out;
       }
       if (body.smm_orders && Array.isArray(body.smm_orders)) {
@@ -1203,9 +1231,18 @@ module.exports = async (req, res) => {
           // when there's actually a brand-new order to price-check — a
           // ticket reply or profile save that happens to also re-send the
           // unchanged local orders array shouldn't incur it.
-          const hasNewOrder = body.smm_orders.some(function (o) {
-            return o && o.id !== undefined && !ordersAtRequestStart.some(function (eo) { return eo && String(eo.id) === String(o.id); });
-          });
+          const requested = body.smm_orders.filter(order => order && order.id !== undefined
+            && !ordersAtRequestStart.some(existing => existing && String(existing.id) === String(order.id)));
+          const hasNewOrder = requested.length > 0;
+          const customer = usersAtRequestStart.find(user => user && String(user.id) === String(ordersAuth?.sub));
+          if (hasNewOrder && (!customer || customer.status === 'suspended')) {
+            return res.status(403).json({ ok: false, error: 'Order not allowed for this account' });
+          }
+          if (hasNewOrder && !(Number(customer.balance) > 0)) return insufficientFunds();
+          if (hasNewOrder) {
+            const requestedTotal = requested.reduce((total, order) => total + Math.max(0, Number(order.cost) || 0), 0);
+            if (requestedTotal > Number(customer.balance)) return insufficientFunds();
+          }
           let svcCatalogForCheck = null;
           if (hasNewOrder && SVC_BIN_ID) {
             try {
@@ -1215,6 +1252,9 @@ module.exports = async (req, res) => {
             } catch (e) { svcCatalogForCheck = null; }
           }
           const allowedOrders = sanitizeCustomerOrderWrites(body.smm_orders, ordersAtRequestStart, ordersAuth && ordersAuth.sub, svcCatalogForCheck);
+          if (hasNewOrder && acceptedNewOrders.length !== requested.length) {
+            return res.status(422).json({ ok: false, error: 'Order did not meet the service or wallet requirements.' });
+          }
           if (allowedOrders.length) current.smm_orders = mergeById(current.smm_orders, allowedOrders);
         }
       }
@@ -1561,6 +1601,18 @@ module.exports = async (req, res) => {
 
       current.smm_ts = Date.now();
 
+      if (requiredOrderDebits.some(debit => {
+        const user = (current.smm_users || []).find(item => String(item.id) === String(debit.userId));
+        return !user?.transactions?.some(tx => String(tx.id) === debit.id && tx.type === 'spend');
+      })) return insufficientFunds();
+
+      if (acceptedFreeClaim) {
+        const owner = (current.smm_users || []).find(user => String(user.id) === String(acceptedFreeClaim.userId));
+        if (!(Number(owner?.balance) > 0)) return insufficientFunds();
+        owner.freeLikesClaims = (Number(owner.freeLikesClaims) || 0) + 1;
+        owner.lastClaimAt = acceptedFreeClaim.date;
+      }
+
       settleRefunds(current, ordersAtRequestStart);
       const w2 = await writeBin(BIN_ID, current);
       if (!w2.ok) return res.status(200).json({ diag: 'PUT_MAIN_FAILED', jsonbinStatus: w2.status, jsonbinBodyRaw: w2.raw });
@@ -1571,6 +1623,7 @@ module.exports = async (req, res) => {
         users: (current.smm_users || []).length,
         systemAlertNotify,
         orders: (current.smm_orders || []).length,
+        acceptedNewOrders,
         ts: current.smm_ts,
         smm_users_restricted: smmUsersRestricted,
         // Included whenever a write was restricted so a server-to-server
@@ -1583,6 +1636,8 @@ module.exports = async (req, res) => {
       });
     } catch (e) {
       return res.status(200).json({ diag: 'POST_EXCEPTION', error: e.message });
+    } finally {
+      if (walletLock) await releaseSupportRequest(walletLock.key, walletLock.owner);
     }
   }
 

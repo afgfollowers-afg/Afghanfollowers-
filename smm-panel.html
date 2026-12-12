@@ -718,7 +718,7 @@ tr:hover td{background:rgba(30,35,54,.5);}
           <div class="sum-row total"><span>Total</span><span class="sum-val" id="sum-total" style="color:var(--green)">—</span></div>
         </div>
         <div class="gw-warn" id="dup-order-note" style="display:none;cursor:pointer" onclick="this.style.display='none';_dupNoteDismissed=true;" title="Click to dismiss">⚠️ Wait for the current order to finish before placing another order on the same link.<br>Do not submit multiple orders for the same link at the same time — wait for the previous order to finish first.</div>
-        <button class="btn btn-primary" onclick="placeOrder()">⚡ Submit Order</button>
+        <button class="btn btn-primary" id="submit-wallet-order" onclick="placeOrder()">⚡ Submit Order</button>
         <div id="order-submit-notes" style="margin-top:10px;padding:10px 12px;background:rgba(255,200,0,0.07);border:1px solid rgba(255,200,0,0.22);border-radius:9px;font-size:11.5px;color:var(--text-muted,#888);line-height:1.7"></div>
         <div id="flag-review-notice" style="margin-top:12px;border:1.5px solid #ef4444;border-radius:11px;overflow:hidden;font-size:12px;line-height:1.75"></div>
       </div>
@@ -2681,11 +2681,22 @@ function updatePrice(){
 
 // ORDER
 var FINISHED_ORDER_STATUSES=['completed','cancelled','canceled','refunded','failed','partial'];
-function placeOrder(){
+function openOrderAddFunds(balance){
+  navTo('add-funds');
+  showToast('Insufficient balance ($'+(balance||0).toFixed(2)+' available). Add funds to order.','e');
+}
+
+var orderSubmissionPending=false;
+async function placeOrder(){
+  if(orderSubmissionPending) return;
   // A tab left open past the token's expiry would otherwise "place" an order
   // that only exists in this browser: the server rejects the write, nothing
   // is dispatched, and the order disappears from My Orders on the next sync.
   if(!_session||!_session.token||_ppTokenExpired(_session.token)){forceCustomerReauth();return;}
+  var u=getCurrentUser();
+  if(!u){showToast('Login required','e');return;}
+  var bal=Number(u.balance)||0;
+  if(bal<=0){openOrderAddFunds(bal);return;}
   var link=document.getElementById('order-link');
   if(!link||!link.value.trim()){showToast('Please enter target link/username','e');return;}
 
@@ -2740,20 +2751,9 @@ function placeOrder(){
   if(qty<qMin){showToast('Minimum quantity for this service is '+qMin.toLocaleString(),'e');if(qtyEl)qtyEl.focus();return;}
   if(qMax&&qty>qMax){showToast('Maximum quantity for this service is '+qMax.toLocaleString(),'e');if(qtyEl)qtyEl.focus();return;}
   
-  // Get cost from cost field or calculate
-  var costEl=document.getElementById('order-cost');
-  var cost=0;
-  if(costEl&&costEl.value){
-    cost=parseFloat(costEl.value.replace(/[^0-9.]/g,''))||0;
-  }
-  if(!cost&&price) cost=parseFloat((price*qty/1000).toFixed(4));
-  if(!cost) cost=0.0001; // minimum
-  
-  var u=getCurrentUser();
-  if(!u){showToast('Login required','e');return;}
-  
-  var bal=parseFloat(u.balance||0);
-  if(cost>bal){showToast('Insufficient balance ($'+bal.toFixed(2)+' available). Add funds first.','e');return;}
+  if(!Number.isFinite(price)||price<=0){showToast('This service has no valid price.','e');return;}
+  var cost=Math.max(0.0001,Number((price*qty/1000).toFixed(4)));
+  if(cost>bal){openOrderAddFunds(bal);return;}
 
   // Hard gate — the modal is also triggered on focusing the link field (only
   // for a user who already has funds, per checkServiceDropDisclaimer()), but
@@ -2772,7 +2772,8 @@ function placeOrder(){
   var allUsers=[];
   try{allUsers=JSON.parse(localStorage.getItem('smm_users')||'[]');}catch(e){}
   var me=allUsers.find(function(x){return String(x.id)===String(u.id);});
-  if(me){
+  if(!me){showToast('Reload the panel and try again.','e');return;}
+  {
     me.balance=Math.max(0,Math.round((parseFloat(me.balance||0)-cost)*10000)/10000);
     me.orders=(parseInt(me.orders)||0)+1;
     // Cleared so the disclaimer is required again before the *next* order —
@@ -2786,8 +2787,6 @@ function placeOrder(){
     // for it (and the balance would "come back" on the next sync).
     if(!me.transactions) me.transactions=[];
     me.transactions.unshift({id:Date.now(),type:'spend',amount:cost,desc:'Order: '+svcName,date:new Date().toISOString(),status:'approved'});
-    localStorage.setItem('smm_users',JSON.stringify(allUsers));
-    _currentUser=me;
   }
   
   // Get service cancel/refill capability from selected service
@@ -2843,29 +2842,35 @@ function placeOrder(){
   
   var allOrders=[];
   try{allOrders=JSON.parse(localStorage.getItem('smm_orders')||'[]');}catch(e){}
+  var button=document.getElementById('submit-wallet-order');
+  orderSubmissionPending=true;
+  if(button) button.disabled=true;
+  try{
+    var response=await fetch('/api/db',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({smm_users:[me],smm_orders:[order],smm_ts:Date.now()})
+    });
+    var result=await response.json();
+    if(response.status===401||result.smm_users_restricted){forceCustomerReauth();return;}
+    if(result.code==='INSUFFICIENT_FUNDS'){openOrderAddFunds(0);pullFromServerOnLoad();return;}
+    if(!response.ok||!result.ok||!result.acceptedNewOrders?.some(function(id){return String(id)===String(order.id);})){
+      showToast(result.error||'The order was not saved. Please try again.','e');
+      pullFromServerOnLoad();
+      return;
+    }
+  }catch(error){
+    showToast('Could not confirm your order. Refresh My Orders before trying again.','e');
+    pullFromServerOnLoad();
+    return;
+  }finally{
+    orderSubmissionPending=false;
+    if(button) button.disabled=false;
+  }
   allOrders.unshift(order);
   localStorage.setItem('smm_orders',JSON.stringify(allOrders));
+  localStorage.setItem('smm_users',JSON.stringify(allUsers));
   localStorage.setItem('smm_admin_updated',Date.now().toString());
-  
-  // Push to server (sync). /api/place-order (below) immediately does its
-  // own GET /api/db to look this exact order up server-side before
-  // dispatching it — firing both requests in parallel raced this write
-  // against that read, and losing the race meant place-order.js's read
-  // landed before this order existed server-side at all, failing with
-  // "Order not found" even though the order itself was created fine
-  // (and even though its "New Order" Telegram notification, which fires
-  // independently below, already went out). Chaining place-order's call
-  // inside this write's .then() guarantees the order is already
-  // server-side and readable by the time place-order.js looks for it.
-  var dbPush=fetch('/api/db',{method:'POST',
-    headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({smm_users:allUsers,smm_orders:allOrders,smm_ts:Date.now()})
-  }).then(function(r){return r.json();}).then(function(resp){
-    // smm_users_restricted = the server had no valid identity for this
-    // write (token rejected), so the order was NOT saved.
-    if(resp&&resp.smm_users_restricted) forceCustomerReauth();
-    return resp;
-  }).catch(function(){return null;});
+  _currentUser=me;
 
   // Place with provider if service has provId and svcId (matchedSvc already
   // resolved above, before the order object was built). The provider's
@@ -2877,13 +2882,10 @@ function placeOrder(){
   try{
     if(matchedSvc&&matchedSvc.svcId&&matchedSvc.provId){
       sentToProvider=true;
-      dbPush.then(function(resp){
-        if(resp&&resp.smm_users_restricted) return Promise.reject(new Error('session expired'));
-        return fetch('/api/place-order',{
-          method:'POST',
-          headers:{'Content-Type':'application/json'},
-          body:JSON.stringify({orderId:order.id})
-        });
+      fetch('/api/place-order',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({orderId:order.id})
       }).then(function(r){return r.json();}).then(function(d){
         if(d.ok&&d.order){
           // Reflect the now-server-persisted provOrderId in the local cache
@@ -3158,9 +3160,12 @@ function renderFreeLikes(){
   updateFreeLikesHomeBanner();
 }
 
-function claimFreeLikes(){
+var claimSubmissionPending=false;
+async function claimFreeLikes(){
+  if(claimSubmissionPending) return;
   var u=getCurrentUser();
   if(!u){showToast('Login required','e');return;}
+  if(!(Number(u.balance)>0)){openOrderAddFunds(0);return;}
   if(u.status==='suspended'){showToast('Your account is suspended — contact support.','e');return;}
 
   if(isInClaimCooldown(u)){
@@ -3237,9 +3242,6 @@ function claimFreeLikes(){
 
   var allOrders=[];
   try{allOrders=JSON.parse(localStorage.getItem('smm_orders')||'[]');}catch(e){}
-  allOrders.unshift(order);
-  localStorage.setItem('smm_orders',JSON.stringify(allOrders));
-  localStorage.setItem('smm_admin_updated',Date.now().toString());
 
   var allUsers=[];
   try{allUsers=JSON.parse(localStorage.getItem('smm_users')||'[]');}catch(e){}
@@ -3250,13 +3252,28 @@ function claimFreeLikes(){
     me.orders=(parseInt(me.orders)||0)+1;
     me.transactions=me.transactions||[];
     me.transactions.unshift({id:Date.now(),type:'referral',amount:0,desc:'Free Likes reward: 100 '+platform+' likes',date:new Date().toISOString()});
-    localStorage.setItem('smm_users',JSON.stringify(allUsers));
-    _currentUser=me;
   }
 
-  fetch('/api/db',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({smm_users:allUsers,smm_orders:allOrders,smm_ts:Date.now()})
-  }).catch(function(){});
+  claimSubmissionPending=true;
+  try{
+    var response=await fetch('/api/db',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({smm_users:me?[me]:[],smm_orders:[order],smm_ts:Date.now()})});
+    var result=await response.json();
+    if(response.status===401||result.smm_users_restricted){forceCustomerReauth();return;}
+    if(result.code==='INSUFFICIENT_FUNDS'){openOrderAddFunds(0);return;}
+    if(!response.ok||!result.ok||!result.acceptedNewOrders?.some(function(id){return String(id)===String(order.id);})){
+      showToast(result.error||'The claim was not saved.','e');return;
+    }
+  }catch(error){
+    showToast('Could not confirm this claim. Refresh My Orders before trying again.','e');return;
+  }finally{
+    claimSubmissionPending=false;
+  }
+  allOrders.unshift(order);
+  localStorage.setItem('smm_orders',JSON.stringify(allOrders));
+  localStorage.setItem('smm_users',JSON.stringify(allUsers));
+  localStorage.setItem('smm_admin_updated',Date.now().toString());
+  if(me) _currentUser=me;
 
   // No provider dispatch here — an admin must approve this claim first (see
   // approveFreeLikes()/rejectFreeLikes() in admin.html).
