@@ -19,7 +19,7 @@ function app({ failWrite = false, failTelegram = false } = {}) {
       sent.push(JSON.parse(opts.body));
       return { ok: !failTelegram, json: async () => ({ ok: !failTelegram }) };
     }
-    if (url.includes('/test-services/')) return { ok: true, text: async () => JSON.stringify({ record: { smm_svc: [[1, 100, 'Test service', 'Test', 'Test provider', 1, 1, 2, 1, 10000, true]] } }) };
+    if (url.includes('/test-services/')) return { ok: true, text: async () => JSON.stringify({ record: { smm_svc: [[1, 100, 'Test service', 'Test', 'Test provider', 1, 1, 2, 1, 10000, 1, 1]] } }) };
     if (opts.method === 'PUT') {
       if (!failWrite) record = JSON.parse(opts.body);
       return { ok: !failWrite, status: failWrite ? 500 : 200, text: async () => '{}' };
@@ -120,7 +120,7 @@ test('historical admin refund descriptions are linked without crediting a second
 });
 
 test('new paid orders require a matching accepted debit before they can later be refunded', async () => {
-  const order = { id: 20, userId: 1, svcId: 100, provId: 1, cost: 2, qty: 1000, status: 'pending', cancel: true };
+  const order = { id: 20, userId: 1, svcId: 100, provId: 1, cost: 2, qty: 1000, status: 'pending', cancel: true, link: 'https://example.invalid/target' };
   const unpaid = app();
   await unpaid.request({ smm_orders: [order] });
   assert.equal(unpaid.record.smm_orders.length, 1);
@@ -132,6 +132,23 @@ test('new paid orders require a matching accepted debit before they can later be
   assert.equal(paid.record.smm_users[0].balance, 3);
   assert.equal((await paid.request({ action: 'cancel_order', orderId: 20 })).body.ok, true);
   assert.equal(paid.record.smm_users[0].balance, 5);
+});
+
+test('empty wallets and fabricated approval requests cannot create orders', async () => {
+  const order = { id: 21, userId: 1, svcId: 100, provId: 1, cost: 0, qty: 1,
+    status: 'pending_approval', free: true, link: 'https://example.invalid/test' };
+  const empty = app();
+  empty.record.smm_users[0].balance = 0;
+  const rejected = await empty.request({ smm_orders: [order] });
+  assert.equal(rejected.status, 409);
+  assert.equal(rejected.body.code, 'INSUFFICIENT_FUNDS');
+  assert.equal(empty.record.smm_orders.length, 1);
+  assert.equal(empty.record.smm_users[0].transactions.length, 0);
+
+  const funded = app();
+  assert.equal((await funded.request({ smm_orders: [order] })).status, 422);
+  assert.equal(funded.record.smm_orders.length, 1);
+  assert.equal(funded.record.smm_users[0].balance, 5);
 });
 
 test('admin refund action rejects expired/customer sessions and works for an admin', async () => {

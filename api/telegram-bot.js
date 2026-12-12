@@ -271,7 +271,7 @@ async function handleQtyLinkText(token, chatId, user, users, text, isEnglish) {
 
   const cost = parseFloat((pending.price * qty / 1000).toFixed(4)) || 0.0001;
   const balance = parseFloat(user.balance) || 0;
-  if (cost > balance) {
+  if (balance <= 0 || cost > balance) {
     await tgApi(token, 'sendMessage', {
       chat_id: chatId, parse_mode: 'HTML',
       text: isEnglish
@@ -322,7 +322,7 @@ async function confirmPendingOrder(token, chatId, isEnglish) {
     return;
   }
   const balance = parseFloat(user.balance) || 0;
-  if (pending.cost > balance) {
+  if (balance <= 0 || !(pending.cost > 0) || pending.cost > balance) {
     user.tgPending = null;
     await saveUsers(users);
     await tgApi(token, 'sendMessage', {
