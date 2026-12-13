@@ -2364,7 +2364,7 @@ var _platSvgMap={
   twitch:'<svg viewBox="0 0 24 24" fill="white" width="16" height="16"><path d="M11.571 4.714h1.715v5.143H11.57zm4.715 0H18v5.143h-1.714zM6 0L1.714 4.286v15.428h5.143V24l4.286-4.286h3.428L22.286 12V0zm14.571 11.143l-3.428 3.428h-3.429l-3 3v-3H6.857V1.714h13.714z"/></svg>',
 };
 
-function renderCategoryList(){
+function renderCategoryList(preferredService){
   var q=(document.getElementById('order-search').value||'').toLowerCase();
   var plat=S.selPlat||Object.keys(platSvcs)[0]||'other';
 
@@ -2430,10 +2430,10 @@ function renderCategoryList(){
   });
 
   // Load services for selected category
-  loadCatServices(selCatName);
+  loadCatServices(selCatName,preferredService);
 }
 
-function loadCatServices(catName){
+function loadCatServices(catName,preferredService){
   var svcs=catSvcsMap[catName]||[];
   var sel=document.getElementById('order-service');
   var opts='';
@@ -2441,25 +2441,27 @@ function loadCatServices(catName){
     opts+='<option value="'+svcs[j].v+'" data-price="'+svcs[j].p+'" data-time="'+(svcs[j].time||'1-24h')+'">'+svcs[j].name+' — '+fmt(svcs[j].p)+'/K</option>';
   }
   sel.innerHTML=opts;
-  renderServiceList2(svcs);
+  renderServiceList2(svcs,preferredService);
 }
 
-function renderServiceList2(svcs){
+function renderServiceList2(svcs,preferredService){
   var sec=document.getElementById('order-svc-section');
   var dd=document.getElementById('order-svc-dropdown');
   if(!svcs||!svcs.length){
     if(sec) sec.style.display='none';
+    if(dd) dd.replaceChildren();
     return;
   }
   if(sec) sec.style.display='block';
   var opts='';
   for(var i=0;i<svcs.length;i++){
     var safeName=(svcs[i].name||'').replace(/"/g,'&quot;');
-    opts+='<option value="'+i+'" data-svcname="'+safeName+'">'+svcs[i].name+' — '+fmt(svcs[i].p)+'/K  ('+(svcs[i].time||'1-24h')+')</option>';
+    opts+='<option value="'+i+'" data-service-key="'+escHtml(svcs[i].v).replace(/"/g,'&quot;')+'" data-svcname="'+safeName+'">'+svcs[i].name+' — '+fmt(svcs[i].p)+'/K  ('+(svcs[i].time||'1-24h')+')</option>';
   }
   dd.innerHTML=opts;
-  dd.selectedIndex=0;
-  S.selSvcIdx=0;
+  var preferredIdx=preferredService==null?-1:svcs.findIndex(function(service){return String(service.v)===preferredService;});
+  dd.selectedIndex=preferredIdx<0?0:preferredIdx;
+  S.selSvcIdx=dd.selectedIndex;
   syncServiceFromDropdown2(svcs);
   renderSvcItemsList(svcs);
   updateSvcTriggerLabel();
@@ -4935,24 +4937,35 @@ function pullFromServerOnLoad(){
         changed=true;
       }
       var svcChanged=false;
+      var selectedOption=document.getElementById('order-svc-dropdown')?.selectedOptions?.[0];
+      var preferredService=selectedOption?.dataset?.serviceKey;
       if(d.smm_categories&&Array.isArray(d.smm_categories)){
-        localStorage.setItem('smm_categories',JSON.stringify(d.smm_categories));
-        svcChanged=true;
+        var nextsmm_categories=JSON.stringify(d.smm_categories);
+        if(nextsmm_categories!==localStorage.getItem('smm_categories')){
+          localStorage.setItem('smm_categories',nextsmm_categories);
+          svcChanged=true;
+        }
       }
       if(d.smm_svc&&Array.isArray(d.smm_svc)&&d.smm_svc.length){
-        localStorage.setItem('smm_svc',JSON.stringify(d.smm_svc));
-        svcChanged=true;
+        var nextsmm_svc=JSON.stringify(d.smm_svc);
+        if(nextsmm_svc!==localStorage.getItem('smm_svc')){
+          localStorage.setItem('smm_svc',nextsmm_svc);
+          svcChanged=true;
+        }
       }
       // smm_panel_cat_order is the admin's explicit category display order — always
       // store it when the server sends it so rebuildServiceMaps() can use it.
       if(d.smm_panel_cat_order&&Array.isArray(d.smm_panel_cat_order)&&d.smm_panel_cat_order.length){
-        localStorage.setItem('smm_panel_cat_order',JSON.stringify(d.smm_panel_cat_order));
-        svcChanged=true;
+        var nextsmm_panel_cat_order=JSON.stringify(d.smm_panel_cat_order);
+        if(nextsmm_panel_cat_order!==localStorage.getItem('smm_panel_cat_order')){
+          localStorage.setItem('smm_panel_cat_order',nextsmm_panel_cat_order);
+          svcChanged=true;
+        }
       }
       if(svcChanged){
         rebuildServiceMaps();
         var np=document.getElementById('page-new-order');
-        if(np&&np.style.display!=='none') renderCategoryList();
+        if(np&&np.style.display!=='none') renderCategoryList(preferredService);
         var sp=document.getElementById('page-services');
         if(sp&&sp.style.display!=='none') renderBrowse();
       }

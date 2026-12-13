@@ -178,7 +178,8 @@ async function providerPriceAction(req, body) {
     const record = latest.record;
     const config = record.provider_price_sync || {};
     const history = record.provider_price_audit_gz ? base64ToObj(record.provider_price_audit_gz) : [];
-    const status = () => ({ ok: true, available, automatic: config.automatic === true, lastRun: config.lastRun, history });
+    let syncedCatalog;
+    const status = () => ({ ok: true, available, automatic: available && config.automatic !== false, lastRun: config.lastRun, history, catalog: syncedCatalog });
     if (body.action === 'provider_price_status') return { status: 200, body: status() };
     if (body.action === 'provider_price_settings') {
       if (body.automatic === true && !available) {
@@ -186,11 +187,17 @@ async function providerPriceAction(req, body) {
       }
       config.automatic = body.automatic === true;
     } else {
-      if (body.mode === 'automatic' && config.automatic !== true) return { status: 200, body: { ok: true, skipped: true } };
-      if (config.lastRun?.startedAt > body.startedAt) return { status: 200, body: status() };
+      if (body.mode === 'automatic' && (!available || config.automatic === false)) return { status: 200, body: { ok: true, skipped: true } };
       const catalog = record.svc_gz ? base64ToObj(record.svc_gz) : (record.smm_svc || []);
-      const { rows, changes } = priceUpdates(catalog, body.observations);
-      const run = { at: new Date().toISOString(), startedAt: body.startedAt, mode: body.mode, changed: changes.length, failed: body.failed };
+      const lastObserved = config.lastObserved || {};
+      const fresh = body.observations.filter(([providerId]) => (lastObserved[providerId] || 0) <= body.startedAt);
+      const { rows, changes } = priceUpdates(catalog, fresh);
+      if (body.mode === 'manual') syncedCatalog = rows;
+      for (const [providerId] of fresh) lastObserved[providerId] = body.startedAt;
+      config.lastObserved = lastObserved;
+      const run = { at: new Date().toISOString(), startedAt: body.startedAt, mode: body.mode,
+        providerId: body.providerId ?? null, matched: fresh.length, changed: changes.length, failed: body.failed };
+
       config.lastRun = run;
       if (changes.length) {
         record.svc_gz = gzipToBase64(rows);

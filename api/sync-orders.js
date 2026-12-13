@@ -153,7 +153,13 @@ module.exports = async (req, res) => {
       return res.status(403).json({ ok: false, error: 'Admin login required' });
     }
     try {
-      const result = await runProviderPriceSync(scheduled ? 'automatic' : 'manual');
+      const body = scheduled ? {} : (typeof req.body === 'string' ? JSON.parse(req.body || '{}') : req.body || {});
+      const providerId = body.providerId == null ? null : String(body.providerId);
+      if (providerId !== null && !/^[a-zA-Z0-9_-]{1,80}$/.test(providerId)) {
+        return res.status(400).json({ ok:false, error:'Invalid provider' });
+      }
+      const result = await runProviderPriceSync(scheduled ? 'automatic' : 'manual', providerId);
+      if (result.skipped && result.error) return res.status(404).json(result);
       return res.status(result.ok ? 200 : 502).json(result);
     } catch (_) {
       return res.status(502).json({ ok: false, error: 'Could not synchronize provider prices' });
@@ -1857,7 +1863,7 @@ async function fetchProviderServices(url, key) {
   }
 }
 
-async function runProviderPriceSync(mode) {
+async function runProviderPriceSync(mode, requestedProvider = null) {
   const callDb = async (body) => {
     const response = await fetchInternal(API_BASE + '/api/db', {
       method: 'POST', headers: dbHeaders(), body: JSON.stringify(body)
@@ -1880,24 +1886,31 @@ async function runProviderPriceSync(mode) {
   }
   const imported = new Map();
   for (const row of db.smm_svc) {
-    if (!row[5] || !row[1]) continue;
+    if (!Array.isArray(row) || !row[5] || !row[1]) continue;
     const providerId = String(row[5]);
+    if (requestedProvider !== null && providerId !== requestedProvider) continue;
     if (!imported.has(providerId)) imported.set(providerId, new Set());
     imported.get(providerId).add(String(row[1]));
   }
   const providers = db.smm_providers || [];
+  if (requestedProvider !== null && !resolveOrderProvider(providers, requestedProvider)) {
+    return { ok:false, skipped:true, error:'Provider is not saved on the server' };
+  }
+  if (requestedProvider !== null && !imported.has(requestedProvider)) {
+    return { ok:false, skipped:true, error:'No imported services for this provider' };
+  }
   const observations = [];
   const failed = [];
   await Promise.all([...imported].map(async ([providerId, serviceIds]) => {
     const provider = resolveOrderProvider(providers, providerId);
     const name = String(provider?.name || providerId).slice(0, 100);
     if (!provider?.url || !provider.key) {
-      failed.push(name);
+      failed.push(name + ': API key or URL is not configured');
       return;
     }
     const { services } = await fetchProviderServices(provider.url, provider.key);
     if (!services) {
-      failed.push(name);
+      failed.push(name + ': provider did not return a service catalog');
       return;
     }
     const configuredMargin = Number(provider.margin ?? 20);
@@ -1910,9 +1923,9 @@ async function runProviderPriceSync(mode) {
       observations.push([providerId, serviceId, rate, markup]);
       matched++;
     }
-    if (!matched) failed.push(name);
+    if (!matched) failed.push(name + ': no matching service IDs with valid rates');
   }));
-  return callDb({ action: 'provider_price_apply', mode, startedAt, observations, failed });
+  return callDb({ action: 'provider_price_apply', mode, startedAt, observations, failed, providerId: requestedProvider });
 }
 
 function medianPrice(services, filterByIds) {

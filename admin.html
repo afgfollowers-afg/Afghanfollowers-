@@ -2608,7 +2608,7 @@ function rProvs(){
     h+='<td style="font-size:11px;color:var(--mt)">'+escHtmlAdmin(p.url)+'</td>';
     h+='<td><span id="bal-'+p.id+'" style="cursor:pointer;color:'+(p.balance?'var(--gr)':'var(--mt)')+';font-weight:700;font-size:13px" onclick="chkBal(\''+String(p.id).replace(/'/g,'')+'\')" title="Click to check balance">'+(p.balance?'$'+p.balance:'↻ Check')+'</span></td>';
     h+='<td><span class="b '+(sc?'bg':'by')+'" style="cursor:pointer" onclick="showQuickImport('+p.id+')" title="Search, filter and import services from this provider">'+(sc?sc+' services':'Load Services')+'</span></td>';
-    h+='<td><div style="display:flex;gap:5px"><button class="btn btn-p btn-sm" onclick="editProv('+p.id+')">⚙ Edit</button><button class="btn btn-d btn-sm btn-ico" onclick="delProv('+p.id+')">✕</button></div></td></tr>';
+    h+='<td><div style="display:flex;flex-wrap:wrap;gap:5px"><button class="btn btn-g btn-sm" type="button" data-provider-id="'+escHtmlAdmin(p.id).replace(/"/g,'&quot;')+'" onclick="syncPrices(this.dataset.providerId,this)">↻ Update Prices</button><button class="btn btn-p btn-sm" onclick="editProv('+p.id+')">⚙ Edit</button><button class="btn btn-d btn-sm btn-ico" onclick="delProv('+p.id+')">✕</button></div></td></tr>';
   }
   document.getElementById('prov-tbl').innerHTML=h+'</tbody></table>';
 }
@@ -2807,7 +2807,7 @@ function go(pg,el){
   if(pg==='dashboard') initDash();
   else if(pg==='users') rUsers(getRealUsers());
   else if(pg==='orders'){rOrders(getRealOrders());rRefVisitQueue();rStuckOrders();}
-  else if(pg==='services'){rSvcs();loadProviderPriceSync();}
+  else if(pg==='services'){rSvcs();pullFromServer(true);loadProviderPriceSync();}
   else if(pg==='announcements') rAnnouncements();
   else if(pg==='blog') rBlog();
   else if(pg==='emailauto') eaInit();
@@ -4851,7 +4851,7 @@ function showProviderPriceSync(result){
   automatic.disabled=!result.available&&!result.automatic;
   var run=result.lastRun;
   var status=run
-    ? new Date(run.at).toLocaleString()+' · '+run.mode+' · '+run.changed+' prices updated'
+    ? new Date(run.at).toLocaleString()+' · '+run.mode+' · '+run.changed+' prices updated'+(run.matched==null?'':' / '+run.matched+' matched')
     : 'Sync uses live provider rates and keeps each service’s current markup percentage.';
   if(run&&run.failed.length) status+=' · Could not read prices from '+run.failed.join(', ');
   if(!result.available) status+=' · Daily sync is unavailable until Redis and CRON_SECRET are configured.';
@@ -4906,12 +4906,20 @@ function saveProviderPriceSync(input){
   });
 }
 
-function syncPrices(){
+function syncPrices(providerId, trigger){
+  if(providerPriceBusy) return;
+  if(trigger) trigger.disabled=true;
   return updateProviderPriceSync(async function(){
-    var result=await providerPriceRequest('/api/sync-orders?job=provider-prices',{});
-    pullFromServer();
+    var result=await providerPriceRequest('/api/sync-orders?job=provider-prices',providerId?{providerId:providerId}:{});
+    refreshAdminCatalog(result.catalog);
+    var run=result.lastRun;
+    if(run){
+      var errors=run.failed||[];
+      if(errors.length) toast(errors.join(' · '),'w');
+      else toast(run.changed+' prices updated · '+(run.matched||0)+' matched','s');
+    }
     return result;
-  });
+  }).finally(function(){if(trigger) trigger.disabled=false;});
 }
 
 // ── BULK EDITOR ──
@@ -9517,16 +9525,26 @@ function forceSync(){
     }).catch(function(){});
 }
 
-function pullFromServer(){
+// Services are stored separately and may change without advancing the main timestamp.
+function refreshAdminCatalog(rows){
+  if(!Array.isArray(rows)) return;
+  var next=JSON.stringify(rows);
+  if(next===(localStorage.getItem('smm_svc')||'[]')) return;
+  localStorage.setItem('smm_svc',next);
+  if(document.getElementById('pg-services').classList.contains('on')) rSvcs();
+}
+
+function pullFromServer(includeCatalog){
   var controller=new AbortController();
   var timeout=setTimeout(function(){controller.abort();},8000);
   // ?nosvc=1 → the 30s auto-refresh reads only the main record, not the
   // rarely-changing service catalog, so each poll is one storage read instead
   // of two (keeps the fast refresh affordable). Services still load fully on
   // page load and via the Services page's own sync.
-  return fetch('/api/db?nosvc=1',{method:'GET',signal:controller.signal})
+  return fetch(includeCatalog===true?'/api/db':'/api/db?nosvc=1',{method:'GET',signal:controller.signal})
     .then(function(r){clearTimeout(timeout);if(!r.ok)throw new Error('HTTP '+r.status);return r.json();})
     .then(function(d){
+      if(d?.smm_svc?.length) refreshAdminCatalog(d.smm_svc);
       if(!d||!d.smm_ts) return;
       var serverTs=parseInt(d.smm_ts||0);
       if(serverTs<=_lastServerTs) return; // No new data
@@ -9581,22 +9599,6 @@ function pullFromServer(){
         localStorage.setItem('smm_payment_methods',JSON.stringify(pms));
         var activePgPm=document.querySelector('.page.on');
         if(activePgPm&&activePgPm.id==='pg-settings'&&document.getElementById('pm-tbl')) rPms();
-      }
-      // Services (smm_svc) were pushed to the server by every Quick Import /
-      // add / edit, but this admin panel never read them back down — a
-      // second browser/device (or the same one after a storage clear) had
-      // an empty local smm_svc and the Services page showed nothing, even
-      // though the real catalog was sitting on the server the whole time
-      // (smm-panel.html, the customer-facing side, already reads this same
-      // field correctly — only the admin panel was missing it).
-      if(d.smm_svc&&Array.isArray(d.smm_svc)&&d.smm_svc.length){
-        var localSvc=localStorage.getItem('smm_svc')||'[]';
-        var newSvc=JSON.stringify(d.smm_svc);
-        if(newSvc!==localSvc){
-          localStorage.setItem('smm_svc',newSvc);
-          var activePgSvc=document.querySelector('.page.on');
-          if(activePgSvc&&activePgSvc.id==='pg-services') rSvcs();
-        }
       }
       var provChanged=mergeProvidersFromServer(d.smm_providers);
       if(provChanged){
@@ -9697,8 +9699,8 @@ function pushToServer(){
 // ONE read (main record) not two, and it skips entirely while the tab is
 // backgrounded — a focus/visibility handler pulls fresh data the instant the
 // admin returns, so a hidden tab costs nothing yet never shows stale data.
-setInterval(function(){ if(document.visibilityState==='visible') pullFromServer(); },30000);
-setTimeout(pullFromServer,500);
+setInterval(function(){ if(document.visibilityState==='visible') pullFromServer(document.getElementById('pg-services').classList.contains('on')); },30000);
+setTimeout(function(){pullFromServer(true);},500);
 var _lastAdminVisPull=Date.now();
 function _adminPullIfDue(){ if(Date.now()-_lastAdminVisPull<5000) return; _lastAdminVisPull=Date.now(); pullFromServer(); }
 document.addEventListener('visibilitychange',function(){ if(document.visibilityState==='visible') _adminPullIfDue(); });
