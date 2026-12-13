@@ -72,7 +72,7 @@ async function handleLogin(body) {
     });
   }
 
-  const token = signToken({ sub: user.id, role: user.role || 'user' });
+  const token = signToken({ sub: user.id, role: 'user' });
   const safeUser = Object.assign({}, user, upgrade || {});
   delete safeUser.password;
   delete safeUser.salt;
@@ -192,7 +192,7 @@ async function handleGoogleLogin(body) {
     });
   }
 
-  const token = signToken({ sub: user.id, role: user.role || 'user' });
+  const token = signToken({ sub: user.id, role: 'user' });
   const safeUser = Object.assign({}, user);
   delete safeUser.password;
   delete safeUser.salt;
@@ -214,36 +214,12 @@ async function logAdminLoginAttempt(entry) {
   } catch (e) { /* best-effort */ }
 }
 
-// Bootstrap recovery for an smm_admin_creds that was never set or got
-// cleared. api/db.js seeds that key as {}, the panel's own change-password
-// form (admin.html) only runs once you are ALREADY logged in as admin, and
-// db.js gates writes to smm_admin_creds behind an admin token — so an empty
-// key means there is no route back into the panel from the UI at all.
-//
-// This deliberately restores the admin/admin123 default that #105 removed,
-// at the repo owner's explicit instruction after the tradeoff was spelled
-// out. KNOW WHAT THIS MEANS: the moment smm_admin_creds is empty, anyone who
-// reads this file — it is the panel's default and is published here in
-// plaintext — can log into the admin panel of a deployment that holds
-// customer wallet balances and PayPal history. Treat the default as public.
-//
-// ADMIN_BOOTSTRAP_USER / ADMIN_BOOTSTRAP_PASSWORD still override the default
-// if they are set in Vercel, so the credential can be changed later without
-// another code change. Out of the box, with neither set, this seeds exactly
-// admin / admin123.
-//
-// Change the password in the panel (Settings -> Security) as soon as you are
-// back in; that writes a real salted credential and this fallback goes dormant
-// until smm_admin_creds is emptied again.
+// A fresh installation can seed credentials only from an explicitly configured secret.
 const BOOTSTRAP_USER = process.env.ADMIN_BOOTSTRAP_USER || 'admin';
-const BOOTSTRAP_PASSWORD = process.env.ADMIN_BOOTSTRAP_PASSWORD || 'admin123';
+const BOOTSTRAP_PASSWORD = process.env.ADMIN_BOOTSTRAP_PASSWORD || '';
 
 async function seedAdminCreds() {
-  // Stored salted+stretched via _passhash.js, NOT as the literal string
-  // 'admin123' — handleAdminLogin() below verifies with
-  // hashPass(password, creds.salt) and rejects any record without a salt, so
-  // a plaintext password field would seed a credential that can never log in.
-  // That exact bug is what 873d9bc had to fix last time this default existed.
+  if (BOOTSTRAP_PASSWORD.length < 16 || !DEVICE_ENROLL_CODE) return null;
   const salt = genSalt();
   const creds = { username: BOOTSTRAP_USER, password: hashPass(BOOTSTRAP_PASSWORD, salt), salt };
   // db.js stamps smm_admin_creds_changed_at / _change_log on this write, so
@@ -272,18 +248,38 @@ async function seedAdminCreds() {
 async function verifyAdminPassword(body) {
   const username = String(body.username || '').trim();
   const password = body.password;
-  if (!username || !password) {
+  if (!username || username === 'service' || typeof password !== 'string' || !password) {
     return { ok: false, reason: 'missing-credentials', error: 'Missing username or password' };
   }
 
   const dbResp = await fetchInternal(API_BASE + '/api/db', { headers: dbHeaders() });
   const db = await dbResp.json();
-  // An empty smm_admin_creds self-heals into the default admin credential
-  // (see seedAdminCreds above) rather than blocking login. This reverses
-  // #105 by the owner's decision — the default password is public, which is
-  // survivable only because the device gate in handleAdminLogin() means the
-  // password alone no longer gets anyone into the panel.
+  if (!dbResp.ok || db.diag || db.error) {
+    return { ok:false, reason:'admin-storage-unavailable', error:'Admin authentication is temporarily unavailable.' };
+  }
   let creds = db.smm_admin_creds;
+  const recoveryPassword = process.env.ADMIN_RECOVERY_PASSWORD || '';
+  const recoveryUsername = process.env.ADMIN_RECOVERY_USERNAME || '';
+  if (recoveryUsername && creds?.recoveryEpoch !== DEVICE_EPOCH) {
+    if (recoveryPassword.length < 16 || !recoveryUsername || !DEVICE_ENROLL_CODE) {
+      return { ok:false, reason:'admin-recovery-unavailable', error:'Admin authentication is temporarily unavailable.' };
+    }
+    const digest = value => crypto.createHash('sha256').update(value).digest();
+    if (username !== recoveryUsername || typeof password !== 'string' ||
+        !crypto.timingSafeEqual(digest(password), digest(recoveryPassword))) {
+      return { ok:false, reason:'invalid-credentials', error:'Invalid credentials' };
+    }
+    const salt = genSalt();
+    const updated = { username: recoveryUsername, salt, password: hashPass(password, salt), recoveryEpoch: DEVICE_EPOCH };
+    const saved = await fetchInternal(API_BASE + '/api/db', {
+      method:'POST', headers:dbHeaders(), body:JSON.stringify({ smm_admin_creds:updated })
+    });
+    const result = await saved.json();
+    if (!saved.ok || !result.ok) {
+      return { ok:false, reason:'admin-recovery-write-failed', error:'Admin authentication is temporarily unavailable.' };
+    }
+    creds = updated;
+  }
   if (!creds || !creds.username || !creds.password) {
     creds = await seedAdminCreds();
     if (!creds) {
@@ -316,9 +312,7 @@ async function verifyAdminPassword(body) {
 //      quota ceiling.
 //
 // Enrolling a device requires the admin password AND ADMIN_DEVICE_ENROLL_CODE,
-// a value that exists only in Vercel's environment. That second factor is what
-// makes the public admin/admin123 default survivable: knowing the password does
-// not by itself get anyone in, and the enroll code is not in this repo.
+// a value that exists only in Vercel's environment.
 //
 // Revocation is deliberately coarse (there is one admin with a couple of
 // devices, not a fleet): bump ADMIN_DEVICE_EPOCH in Vercel and every enrolled

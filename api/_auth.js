@@ -35,6 +35,9 @@ function signToken(payload, ttlSeconds) {
   const header = { alg: 'HS256', typ: 'JWT' };
   const now = Math.floor(Date.now() / 1000);
   const body = Object.assign({}, payload, { iat: now, exp: now + (ttlSeconds || DEFAULT_TTL_SECONDS) });
+  if (body.role === 'admin') {
+    body.adminEpoch = process.env.ADMIN_DEVICE_EPOCH || '1';
+  }
   const headerB64 = base64url(JSON.stringify(header));
   const bodyB64 = base64url(JSON.stringify(body));
   const sig = crypto.createHmac('sha256', SECRET).update(headerB64 + '.' + bodyB64).digest();
@@ -60,6 +63,8 @@ function verifyToken(token) {
   let payload;
   try { payload = JSON.parse(base64urlDecode(bodyB64)); } catch (e) { return null; }
   if (!payload || typeof payload.exp !== 'number' || Math.floor(Date.now() / 1000) > payload.exp) return null;
+  if (payload.role === 'admin' &&
+      payload.adminEpoch !== (process.env.ADMIN_DEVICE_EPOCH || '1')) return null;
   return payload;
 }
 
