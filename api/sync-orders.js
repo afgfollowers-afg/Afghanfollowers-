@@ -147,8 +147,8 @@ module.exports = async (req, res) => {
   if (req.query?.job === 'gift-rewards') return require('./_gift-rewards').giftRewards(req, res);
 
   if (req.query?.job === 'provider-prices') {
-    const scheduled = req.method === 'GET' && process.env.CRON_SECRET
-      && req.headers.authorization === 'Bearer ' + process.env.CRON_SECRET;
+    const scheduled = req.method === 'GET' &&
+      await require('./_price-schedule-auth').verifyPriceSchedule(req.headers.authorization);
     if (!scheduled && (req.method !== 'POST' || getAuth(req)?.role !== 'admin')) {
       return res.status(403).json({ ok: false, error: 'Admin login required' });
     }

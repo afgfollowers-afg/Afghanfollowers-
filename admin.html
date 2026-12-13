@@ -858,7 +858,7 @@ th{font-size:10px;}
             <button type="button" class="btn btn-g btn-sm" id="provider-price-now" onclick="syncPrices()" disabled>Sync provider prices now</button>
             <label style="display:flex;align-items:center;gap:6px">
               <input id="provider-price-auto" type="checkbox" onchange="saveProviderPriceSync(this)" disabled>
-              Auto-sync daily
+              Auto-sync every 3 hours
             </label>
           </div>
           <div id="provider-price-status" role="status" style="font-size:12px;color:var(--mt)"></div>
@@ -4854,7 +4854,7 @@ function showProviderPriceSync(result){
     ? new Date(run.at).toLocaleString()+' · '+run.mode+' · '+run.changed+' prices updated'+(run.matched==null?'':' / '+run.matched+' matched')
     : 'Sync uses live provider rates and keeps each service’s current markup percentage.';
   if(run&&run.failed.length) status+=' · Could not read prices from '+run.failed.join(', ');
-  if(!result.available) status+=' · Daily sync is unavailable until Redis and CRON_SECRET are configured.';
+  if(!result.available) status+=' · Automatic sync is unavailable until Redis is configured.';
   document.getElementById('provider-price-status').textContent=status;
   var history=document.getElementById('provider-price-history');
   var items=document.createDocumentFragment();

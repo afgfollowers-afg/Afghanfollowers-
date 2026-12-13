@@ -171,7 +171,7 @@ async function providerPriceAction(req, body) {
     return { status: 403, body: { ok: false, error: 'Admin login required' } };
   }
   if (!SVC_BIN_ID) return { status: 503, body: { ok: false, error: 'Service catalog is not configured' } };
-  const available = !!(KV_ENABLED && process.env.CRON_SECRET);
+  const available = KV_ENABLED;
   const operation = async () => {
     const latest = await readBin(SVC_BIN_ID);
     if (!latest.ok) return { status: 502, body: { ok: false, error: 'Could not read the service catalog' } };
@@ -183,7 +183,7 @@ async function providerPriceAction(req, body) {
     if (body.action === 'provider_price_status') return { status: 200, body: status() };
     if (body.action === 'provider_price_settings') {
       if (body.automatic === true && !available) {
-        return { status: 409, body: { ok: false, error: 'Automatic sync requires Redis and CRON_SECRET in production' } };
+        return { status: 409, body: { ok: false, error: 'Automatic sync requires Redis in production' } };
       }
       config.automatic = body.automatic === true;
     } else {
