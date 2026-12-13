@@ -9174,7 +9174,9 @@ function doAdminLogin(){
     if(!d||!d.ok){
       btn.innerHTML='🔐 Sign In';
       btn.disabled=false;
-      showAdminLoginAlert('❌ Incorrect username or password');
+      showAdminLoginAlert(d?.code==='AUTH_UNAVAILABLE'
+        ? 'Admin sign-in is temporarily unavailable. Please contact the site owner.'
+        : '❌ Incorrect username or password');
       document.getElementById('admin-pass-inp').value='';
       return;
     }
