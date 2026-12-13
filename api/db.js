@@ -643,6 +643,7 @@ module.exports = async (req, res) => {
     // "Provider config not found" ever since Track A shipped.
     const _getAuthForGet = AUTH_CONFIGURED ? getAuth(req) : null;
     const isInternalServiceCall = !!(_getAuthForGet && _getAuthForGet.role === 'admin' && _getAuthForGet.sub === 'service');
+    if (!isInternalServiceCall) delete record.smm_admin_creds;
     if (KV_ENABLED && !isInternalServiceCall && req.headers['x-panel-visible'] === '1' &&
         ['user', 'admin'].includes(_getAuthForGet?.role) && _getAuthForGet.sub != null) {
       await notePresence(_getAuthForGet).catch(() => {});
@@ -1380,15 +1381,14 @@ module.exports = async (req, res) => {
         // captured PayPal order can never be credited twice.
         current.smm_paypal_processed = body.smm_paypal_processed;
       }
-      if (body.smm_admin_creds && typeof body.smm_admin_creds === 'object'
-          // Changing the admin login is admin-only. Previously this had NO
-          // auth check, so any caller past the public x-db-key gate could
-          // overwrite the admin username/password and lock the real admin out
-          // — a full account-takeover hole. Gate it like every other admin-
-          // only field. (When AUTH is off nothing here is enforceable anyway;
-          // the real defense is setting AUTH_JWT_SECRET so AUTH_CONFIGURED is
-          // true — see the sanitizer bypass at computeMergedUsers.)
-          && (!AUTH_CONFIGURED || (function () { const a = smmUsersAuth || getAuth(req); return a && a.role === 'admin'; })())) {
+      if (body.smm_admin_creds && typeof body.smm_admin_creds === 'object') {
+        const writer = getAuth(req);
+        if (writer?.role !== 'admin' || writer.sub !== 'service') {
+          return res.status(403).json({ ok:false, error:'Use the authenticated credential-change form' });
+        }
+        if (body.expectedAdminHash !== undefined && body.expectedAdminHash !== current.smm_admin_creds?.password) {
+          return res.status(409).json({ ok:false, error:'Credentials changed. Sign in again.' });
+        }
         // Record WHEN and FROM/TO which username the admin credential last
         // changed, so a credential takeover leaves a visible trace (surfaced
         // by ?diag=admin-audit). Only stamp on a real change, not on an
@@ -1403,10 +1403,7 @@ module.exports = async (req, res) => {
           current.smm_admin_creds_change_log = [{ ts: Date.now(), fromUser: _prevUser, toUser: _newUser, passwordChanged: _pwChanged }]
             .concat(Array.isArray(current.smm_admin_creds_change_log) ? current.smm_admin_creds_change_log : []).slice(0, 20);
         }
-        const adminWrite = getAuth(req);
-        const recoveryEpoch = adminWrite?.sub === 'service'
-          ? (body.smm_admin_creds.recoveryEpoch || _prev.recoveryEpoch)
-          : _prev.recoveryEpoch;
+        const recoveryEpoch = body.smm_admin_creds.recoveryEpoch || _prev.recoveryEpoch;
         current.smm_admin_creds = {
           username: body.smm_admin_creds.username,
           password: body.smm_admin_creds.password,
