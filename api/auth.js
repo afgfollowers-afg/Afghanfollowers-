@@ -17,7 +17,7 @@
 const crypto = require('crypto');
 const { dbHeaders, API_BASE, fetchInternal, logSystemError } = require('./_dbkey');
 const { hashPass, genSalt } = require('./_passhash');
-const { signToken, verifyToken, AUTH_CONFIGURED } = require('./_auth');
+const { signToken, verifyToken, getAuth, AUTH_CONFIGURED } = require('./_auth');
 const { rateLimit } = require('./_ratelimit');
 
 const SITE = 'https://afghanfollowers.online';
@@ -28,6 +28,7 @@ const RATE_LIMITS = {
   register: [5, 15 * 60 * 1000],
   google: [10, 5 * 60 * 1000],
   'admin-login': [5, 15 * 60 * 1000],
+  'admin-change-password': [5, 15 * 60 * 1000],
   // Tighter than admin-login: this is the one path that mints a trusted
   // device, so brute-forcing ADMIN_DEVICE_ENROLL_CODE must stay expensive.
   'admin-device-enroll': [3, 30 * 60 * 1000],
@@ -279,6 +280,7 @@ async function verifyAdminPassword(body) {
     if (!saved.ok || !result.ok) {
       return { ok:false, reason:'admin-recovery-write-failed', error:'Admin authentication is temporarily unavailable.' };
     }
+    console.info('[admin-auth] recovery-password-saved');
     creds = updated;
   }
   if (!creds || !creds.username || !creds.password) {
@@ -289,7 +291,7 @@ async function verifyAdminPassword(body) {
   }
 
   if (username !== creds.username || !creds.salt || hashPass(password, creds.salt) !== creds.password) {
-    return { ok: false, reason: 'invalid-credentials', error: 'Invalid credentials' };
+    return { ok: false, reason: username !== creds.username ? 'stored-username-mismatch' : 'stored-password-mismatch', error: 'Invalid credentials' };
   }
   return { ok: true, creds: creds };
 }
@@ -478,6 +480,37 @@ async function handleProfileCheck(body) {
   return { ok: true, username, platform, formatOnly: true };
 }
 
+async function changeAdminPassword(req, body, res) {
+  const session = getAuth(req);
+  if (session?.role !== 'admin' || session.sub === 'service') {
+    return res.status(401).json({ ok:false, error:'Sign in again before changing your password.' });
+  }
+  const username = String(body.username || session.sub).trim();
+  const next = body.newPassword;
+  if (!/^[a-zA-Z0-9._-]{1,60}$/.test(username) || username.toLowerCase() === 'service' ||
+      typeof next !== 'string' || next.length < 16 || next.length > 256) {
+    return res.status(400).json({ ok:false, error:'Use a valid username and a password of 16–256 characters.' });
+  }
+  const verified = await verifyAdminPassword({ username:session.sub, password:body.currentPassword });
+  if (!verified.ok) {
+    const invalid = verified.error === 'Invalid credentials' || verified.reason === 'missing-credentials';
+    return res.status(invalid ? 401 : 503).json({ ok:false, error:invalid
+      ? 'Current password is incorrect.' : 'Admin authentication is temporarily unavailable.' });
+  }
+  const salt = genSalt();
+  const response = await fetchInternal(API_BASE + '/api/db', {
+    method:'POST', headers:dbHeaders(), body:JSON.stringify({
+      smm_admin_creds:{ username, salt, password:hashPass(next, salt) },
+      expectedAdminHash:verified.creds.password
+    })
+  });
+  const result = await response.json();
+  if (response.status === 409) return res.status(409).json({ ok:false, error:'Credentials changed. Sign in again.' });
+  if (!response.ok || !result.ok) return res.status(503).json({ ok:false, error:'Could not save your new password.' });
+  console.info('[admin-auth] password-changed');
+  return res.status(200).json({ ok:true, username, token:signToken({ sub:username, role:'admin', did:session.did }) });
+}
+
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', SITE);
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -500,6 +533,7 @@ module.exports = async (req, res) => {
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
     let result;
+    if (action === 'admin-change-password') return await changeAdminPassword(req, body, res);
     if (action === 'login') result = await handleLogin(body);
     else if (action === 'register') result = await handleRegister(body);
     else if (action === 'google') result = await handleGoogleLogin(body);
@@ -518,7 +552,7 @@ module.exports = async (req, res) => {
     const status = result?.code === 'AUTH_UNAVAILABLE' ? 503 : result?.code === 'INVALID_CREDENTIALS' ? 401 : 200;
     return res.status(status).json(result);
   } catch (e) {
-    if (action === 'admin-login' || action === 'admin-device-enroll') {
+    if (['admin-login', 'admin-device-enroll', 'admin-change-password'].includes(action)) {
       console.error('[admin-auth] unexpected-error');
       return res.status(503).json({ ok:false, error:'Admin authentication is temporarily unavailable.', code:'AUTH_UNAVAILABLE' });
     }

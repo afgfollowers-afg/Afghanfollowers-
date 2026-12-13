@@ -1684,7 +1684,7 @@ th{font-size:10px;}
                 <div class="fg">
                   <label class="fl">New Password <span style="color:var(--rd)">*</span></label>
                   <div style="position:relative">
-                    <input class="fi" id="sec-new-pass" type="password" placeholder="Min 6 characters" oninput="secStrength(this.value)">
+                    <input class="fi" id="sec-new-pass" type="password" placeholder="Min 16 characters" oninput="secStrength(this.value)">
                     <button onclick="toggleSecEye('sec-new-pass',this)" style="position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:none;color:var(--mt);cursor:pointer;font-size:14px">👁</button>
                   </div>
                   <div style="height:3px;background:var(--bd);border-radius:3px;margin-top:5px;overflow:hidden"><div id="sec-str-bar" style="height:100%;width:0%;border-radius:3px;transition:width .3s,background .3s"></div></div>
@@ -1698,7 +1698,7 @@ th{font-size:10px;}
                   </div>
                 </div>
               </div>
-              <button class="btn btn-p" onclick="saveAdminCredentials()">💾 Update Credentials</button>
+              <button class="btn btn-p" id="sec-update-creds" onclick="saveAdminCredentials()">💾 Update Credentials</button>
             </div>
 
             <!-- Session Settings -->
@@ -9031,10 +9031,9 @@ function toast(msg,t){var e=document.getElementById('toast');e.textContent=msg;e
 
 // ═══ ADMIN AUTH ═══
 var ADMIN_SESSION_KEY='smm_admin_session';
-var ADMIN_CREDS_KEY='smm_admin_creds';
+try{localStorage.removeItem('smm_admin_creds');}catch(e){}
 
-// Pull admin credentials + general settings from server immediately on page load,
-// so a fresh browser has the latest username/password before the user tries to log in.
+// Pull the authentication status and general settings on page load.
 // Shows an unmissable banner when the server reports server-side auth is
 // NOT active (AUTH_JWT_SECRET unset in Vercel, or a deploy hasn't picked it
 // up yet). While inactive, api/db.js's whole write-authorization gate is
@@ -9059,9 +9058,6 @@ function showAuthNotConfiguredBanner(){
     .then(function(d){
       if(!d) return;
       if(d.authConfigured===false) showAuthNotConfiguredBanner();
-      if(d.smm_admin_creds&&d.smm_admin_creds.username&&d.smm_admin_creds.password){
-        localStorage.setItem(ADMIN_CREDS_KEY,JSON.stringify(d.smm_admin_creds));
-      }
       if(d.smm_general&&typeof d.smm_general==='object'){
         applyServerGeneral(d.smm_general);
         var _pgSvcE=document.getElementById('pg-services');
@@ -9085,15 +9081,6 @@ function showAuthNotConfiguredBanner(){
       }
     }).catch(function(){});
 })();
-
-function getAdminCreds(){
-  try{
-    var d=localStorage.getItem(ADMIN_CREDS_KEY);
-    if(d) return JSON.parse(d);
-  }catch(e){}
-  // Default credentials
-  return {username:'admin',password:hashPass('admin123','a1f9c3e7b2d84605'),salt:'a1f9c3e7b2d84605'};
-}
 
 function checkAdminSession(){
   try{
@@ -9307,19 +9294,19 @@ function rSecurity(){
   // Load session info
   try{
     var sess=JSON.parse(localStorage.getItem(ADMIN_SESSION_KEY)||'{}');
-    var creds=getAdminCreds();
+    var username=sess.username||'';
     var loginTime=sess.ts?new Date(sess.ts).toLocaleString():'—';
     var expiryH=parseInt(localStorage.getItem('smm_admin_session_dur')||'8');
     var expiresAt=sess.ts?new Date(sess.ts+expiryH*3600000).toLocaleString():'—';
     document.getElementById('sec-session-info').innerHTML=
-      '<div>👤 <strong style="color:var(--tx)">Username:</strong> '+creds.username+'</div>'
+      '<div>👤 <strong style="color:var(--tx)">Username:</strong> '+escHtmlAdmin(username)+'</div>'
       +'<div>🕐 <strong style="color:var(--tx)">Logged in:</strong> '+loginTime+'</div>'
       +'<div>⏰ <strong style="color:var(--tx)">Expires:</strong> '+expiresAt+'</div>';
     // Set session duration selector
     var dur=document.getElementById('sec-session-dur');
     if(dur) dur.value=expiryH;
     // Pre-fill username
-    document.getElementById('sec-new-user').value=creds.username;
+    document.getElementById('sec-new-user').value=username;
   }catch(e){}
 }
 
@@ -9351,54 +9338,40 @@ function showSecAlert(msg,type){
   setTimeout(function(){el.style.display='none';},4000);
 }
 
-function saveAdminCredentials(){
+async function saveAdminCredentials(){
   var currPass=document.getElementById('sec-curr-pass').value;
   var newUser=document.getElementById('sec-new-user').value.trim();
   var newPass=document.getElementById('sec-new-pass').value;
   var confPass=document.getElementById('sec-conf-pass').value;
-
-  // Validate current password
-  if(!currPass){showSecAlert('Please enter your current password','e');return;}
-  var creds=getAdminCreds();
-  if(!verifyPass(currPass,creds)){showSecAlert('❌ Current password is incorrect','e');return;}
-
-  // Validate new password
-  if(!newPass){showSecAlert('Please enter a new password','e');return;}
-  if(newPass.length<6){showSecAlert('Password must be at least 6 characters','e');return;}
+  if(!currPass){showSecAlert('Enter your current password','e');return;}
+  if(newPass.length<16||newPass.length>256){showSecAlert('Use 16–256 characters','e');return;}
   if(newPass!==confPass){showSecAlert('New passwords do not match','e');return;}
-
-  // Save
-  var _newSalt=genSalt();
-  var updated={
-    username:newUser||creds.username,
-    password:hashPass(newPass,_newSalt),
-    salt:_newSalt
-  };
-  localStorage.setItem(ADMIN_CREDS_KEY,JSON.stringify(updated));
-  // Push to server so the new username/password work from any browser
-  fetch('/api/db',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({smm_admin_creds:updated,smm_ts:Date.now()})}).catch(function(){});
-
-  // Update topbar
-  var av=document.getElementById('admin-av');
-  if(av) av.textContent=updated.username[0].toUpperCase();
-  var avName=document.getElementById('admin-av-name');
-  if(avName) avName.textContent=updated.username;
-
-  // Clear fields
-  document.getElementById('sec-curr-pass').value='';
-  document.getElementById('sec-new-pass').value='';
-  document.getElementById('sec-conf-pass').value='';
-  document.getElementById('sec-str-bar').style.width='0%';
-  document.getElementById('sec-str-lbl').textContent='';
-
-  // Hide hint
-  var hint=document.getElementById('admin-hint');
-  if(hint) hint.style.display='none';
-
-  showSecAlert('✅ Credentials updated! Username: '+updated.username,'s');
-  toast('Admin credentials updated!','s');
-  rSecurity();
+  var button=document.getElementById('sec-update-creds');
+  if(button.disabled) return;
+  button.disabled=true;
+  try{
+    var session=JSON.parse(localStorage.getItem(ADMIN_SESSION_KEY)||'{}');
+    var response=await fetch('/api/auth?action=admin-change-password',{
+      method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(session.token||'')},
+      body:JSON.stringify({username:newUser,currentPassword:currPass,newPassword:newPass})
+    });
+    var result=await response.json();
+    if(!response.ok||!result.ok||!result.token){
+      showSecAlert(result.error||'Could not save the new password','e');return;
+    }
+    localStorage.setItem(ADMIN_SESSION_KEY,JSON.stringify({username:result.username,token:result.token,ts:Date.now()}));
+    var avatar=document.getElementById('admin-av');
+    if(avatar) avatar.textContent=result.username[0].toUpperCase();
+    var name=document.getElementById('admin-av-name');
+    if(name) name.textContent=result.username;
+    ['sec-curr-pass','sec-new-pass','sec-conf-pass'].forEach(function(id){document.getElementById(id).value='';});
+    document.getElementById('sec-str-bar').style.width='0%';
+    document.getElementById('sec-str-lbl').textContent='';
+    rSecurity();
+    showSecAlert('Credentials updated','s');
+  }catch(error){
+    showSecAlert('Could not confirm the change. Try signing in before repeating it.','e');
+  }finally{button.disabled=false;}
 }
 
 function saveSessionSettings(){
@@ -9582,9 +9555,6 @@ function pullFromServer(){
           var activePgAl=document.querySelector('.page.on');
           if(activePgAl&&activePgAl.id==='pg-alerts') rAlerts(d.smm_error_log);
         }
-      }
-      if(d.smm_admin_creds&&d.smm_admin_creds.username&&d.smm_admin_creds.password){
-        localStorage.setItem(ADMIN_CREDS_KEY,JSON.stringify(d.smm_admin_creds));
       }
       if(d.smm_general&&typeof d.smm_general==='object'){
         applyServerGeneral(d.smm_general);
