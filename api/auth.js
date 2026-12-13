@@ -205,6 +205,7 @@ async function handleGoogleLogin(body) {
 // completely invisible. This makes every admin-login attempt (success AND
 // failure) visible, viewable via db.js's ?diag=admin-audit. Never throws.
 async function logAdminLoginAttempt(entry) {
+  console.info('[admin-auth]', entry.reason);
   try {
     await fetchInternal(API_BASE + '/api/db', {
       method: 'POST',
@@ -267,7 +268,7 @@ async function verifyAdminPassword(body) {
     const digest = value => crypto.createHash('sha256').update(value).digest();
     if (username !== recoveryUsername || typeof password !== 'string' ||
         !crypto.timingSafeEqual(digest(password), digest(recoveryPassword))) {
-      return { ok:false, reason:'invalid-credentials', error:'Invalid credentials' };
+      return { ok:false, reason:username !== recoveryUsername ? 'recovery-username-mismatch' : 'recovery-password-mismatch', error:'Invalid credentials' };
     }
     const salt = genSalt();
     const updated = { username: recoveryUsername, salt, password: hashPass(password, salt), recoveryEpoch: DEVICE_EPOCH };
@@ -361,7 +362,7 @@ async function handleAdminDeviceEnroll(body, ip, ua) {
   const credCheck = await verifyAdminPassword(body);
   if (!credCheck.ok) {
     await logAdminLoginAttempt({ ok: false, reason: 'device-enroll-bad-credentials', username: String(body.username || '') || null, ip: ip, ua: ua || null });
-    return { ok: false, error: credCheck.error };
+    return { ok:false, error:credCheck.error, code:credCheck.error === 'Invalid credentials' || credCheck.reason === 'missing-credentials' ? 'INVALID_CREDENTIALS' : 'AUTH_UNAVAILABLE' };
   }
   if (!safeEqual(String(body.enrollCode || ''), DEVICE_ENROLL_CODE)) {
     await logAdminLoginAttempt({ ok: false, reason: 'device-enroll-bad-code', username: credCheck.creds.username, ip: ip, ua: ua || null });
@@ -382,7 +383,7 @@ async function handleAdminLogin(body, ip, ua) {
   const credCheck = await verifyAdminPassword(body);
   if (!credCheck.ok) {
     await logAdminLoginAttempt({ ok: false, reason: credCheck.reason, username: String(body.username || '') || null, ip: ip, ua: ua || null });
-    return { ok: false, error: credCheck.error };
+    return { ok:false, error:credCheck.error, code:credCheck.error === 'Invalid credentials' || credCheck.reason === 'missing-credentials' ? 'INVALID_CREDENTIALS' : 'AUTH_UNAVAILABLE' };
   }
   const creds = credCheck.creds;
 
@@ -514,8 +515,13 @@ module.exports = async (req, res) => {
     }
     else if (action === 'profile-check') result = await handleProfileCheck(body);
     else return res.status(200).json({ ok: false, error: 'Unknown action' });
-    return res.status(200).json(result);
+    const status = result?.code === 'AUTH_UNAVAILABLE' ? 503 : result?.code === 'INVALID_CREDENTIALS' ? 401 : 200;
+    return res.status(status).json(result);
   } catch (e) {
+    if (action === 'admin-login' || action === 'admin-device-enroll') {
+      console.error('[admin-auth] unexpected-error');
+      return res.status(503).json({ ok:false, error:'Admin authentication is temporarily unavailable.', code:'AUTH_UNAVAILABLE' });
+    }
     return res.status(200).json({ ok: false, error: e.message });
   }
 };
