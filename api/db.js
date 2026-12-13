@@ -1393,6 +1393,7 @@ module.exports = async (req, res) => {
         // changed, so a credential takeover leaves a visible trace (surfaced
         // by ?diag=admin-audit). Only stamp on a real change, not on an
         // identical re-save.
+        if (body.smm_admin_creds.username === 'service') return res.status(400).json({ ok:false, error:'Reserved admin username' });
         const _prev = current.smm_admin_creds || {};
         const _prevUser = _prev.username || null;
         const _newUser = body.smm_admin_creds.username || null;
@@ -1402,7 +1403,16 @@ module.exports = async (req, res) => {
           current.smm_admin_creds_change_log = [{ ts: Date.now(), fromUser: _prevUser, toUser: _newUser, passwordChanged: _pwChanged }]
             .concat(Array.isArray(current.smm_admin_creds_change_log) ? current.smm_admin_creds_change_log : []).slice(0, 20);
         }
-        current.smm_admin_creds = body.smm_admin_creds;
+        const adminWrite = getAuth(req);
+        const recoveryEpoch = adminWrite?.sub === 'service'
+          ? (body.smm_admin_creds.recoveryEpoch || _prev.recoveryEpoch)
+          : _prev.recoveryEpoch;
+        current.smm_admin_creds = {
+          username: body.smm_admin_creds.username,
+          password: body.smm_admin_creds.password,
+          salt: body.smm_admin_creds.salt,
+          recoveryEpoch
+        };
       }
       if (body.smm_general && typeof body.smm_general === 'object') {
         current.smm_general = body.smm_general;
