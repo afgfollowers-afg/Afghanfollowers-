@@ -4228,13 +4228,9 @@ function qiEsc(s){
   return d.innerHTML;
 }
 
-// Services in this category (or, if cat is '', across ALL categories) that
-// aren't already sitting in the live catalog.
 function qiImportableInCat(services,cat){
-  var existing=JSON.parse(localStorage.getItem(SVC_KEY)||'[]');
-  var existingIds=new Set(existing.map(function(s){return s.svcId?String(s.svcId):null;}).filter(Boolean));
-  return services.filter(function(s){
-    return (!cat||(s.category||'Other')===cat) && !existingIds.has(String(s.service||s.id||''));
+  return services.filter(function(service){
+    return (!cat||(service.category||'Other')===cat) && Boolean(service.service||service.id);
   });
 }
 
@@ -4393,7 +4389,7 @@ function qiFilter(){
 function qiRender(services,provId){
   var p=provs.find(function(x){return x.id===provId;});
   var markup=parseFloat(document.getElementById('qi-markup').value)||20;
-  var existing=JSON.parse(localStorage.getItem(SVC_KEY)||'[]');
+  var existing=getServices().filter(function(service){return String(service.provId)===String(provId);});
   var existingIds=new Set(existing.map(function(s){return s.svcId?String(s.svcId):null;}).filter(Boolean));
 
   if(!services||!services.length){
@@ -4412,9 +4408,9 @@ function qiRender(services,provId){
     var svcId=String(s.service||s.id||'');
     var isImported=existingIds.has(svcId);
     var isSelected=_qiSelected.has(svcId);
-    return '<tr style="background:'+(isImported?'rgba(0,210,160,.04)':'')+(isSelected&&!isImported?'rgba(255,182,39,.06)':'')+';">'
+    return '<tr style="background:'+(isImported?'rgba(0,210,160,.04)':'')+(isSelected?'rgba(255,182,39,.06)':'')+';">'
       +'<td style="text-align:center"><input type="checkbox" class="qi-cb" data-svcid="'+svcId+'" data-provid="'+provId+'" '
-      +(isImported?'disabled title="Already imported"':(isSelected?'checked':''))
+      +(isSelected?'checked':'')
       +' onchange="qiToggleCb(this)"></td>'
       +'<td style="color:var(--mt);font-size:10px">#'+svcId+'</td>'
       +'<td><div style="font-weight:600;font-size:12px;line-height:1.3">'+s.name+'</div>'+(isImported?'<div style="font-size:10px;color:var(--gr)">✓ imported</div>':'')+'</td>'
@@ -4423,10 +4419,7 @@ function qiRender(services,provId){
       +'<td style="color:var(--gr);font-weight:700">$'+myRate+'/K</td>'
       +'<td style="font-size:11px">'+(s.min||0)+'</td>'
       +'<td style="font-size:11px">'+(s.max||0)+'</td>'
-      +'<td>'+(isImported
-        ?'<span class="b bg" style="font-size:10px">✓</span>'
-        :'<button class="btn btn-p btn-sm" style="padding:2px 8px;font-size:11px" data-svcid="'+svcId+'" data-provid="'+provId+'" onclick="qiImportOne(this)">+</button>')
-      +'</td>'
+      +'<td><button class="btn btn-p btn-sm" type="button" style="padding:2px 8px;font-size:11px" data-svcid="'+qiEsc(svcId)+'" onclick="qiImportOne(this)">'+(isImported?'Re-import':'+')+'</button></td>'
       +'</tr>';
   }
 
@@ -4572,10 +4565,7 @@ function qiBuildImportTgMsg(newSvcs){
 }
 
 function qiImportOne(btn){
-  var svcId=btn.dataset.svcid;
-  var provId=parseInt(btn.dataset.provid);
-  _qiSelected.add(String(svcId));
-  qiImportSelected();
+  qiImportSelected(btn.dataset.svcid);
 }
 
 // Provider APIs report cancel/refill support in inconsistent shapes
@@ -4586,7 +4576,7 @@ function qiTruthy(v){
   return v===true||v===1||v==='1'||v==='true';
 }
 
-function qiImportSelected(){
+function qiImportSelected(singleServiceId){
   try{
     var provEl=document.getElementById('qi-provider');
     if(!provEl||!provEl.value){toast('❌ Select a provider first','e');return;}
@@ -4594,21 +4584,16 @@ function qiImportSelected(){
     var p=provs.find(function(x){return x.id===provId;});
     if(!p){toast('❌ Provider not found (id='+provId+')','e');return;}
 
-    // Build selected array from checkboxes directly (most reliable)
-    var selectedArr=[];
-    document.querySelectorAll('.qi-cb:checked:not(:disabled)').forEach(function(cb){
-      if(cb.dataset.svcid) selectedArr.push(cb.dataset.svcid);
+    var selectedIds=new Set(singleServiceId?[String(singleServiceId)]:_qiSelected);
+    var selectedArr=(p.services||[]).filter(function(service){
+      var id=String(service.service||service.id||'');
+      return id&&selectedIds.delete(id);
     });
-    // Fallback to _qiSelected Set
-    if(!selectedArr.length && _qiSelected.size>0){
-      _qiSelected.forEach(function(id){selectedArr.push(id);});
-    }
     if(!selectedArr.length){toast('❌ Select at least one service (use checkboxes or Select All)','e');return;}
 
 
 
     var markup=parseFloat(document.getElementById('qi-markup').value)||20;
-    p.margin=markup;saveProvs();
 
     var groupByEl=document.getElementById('qi-group-by');
     var groupBy=groupByEl?groupByEl.value:'provider';
@@ -4616,36 +4601,23 @@ function qiImportSelected(){
     var customCat=customCatEl?customCatEl.value.trim():'';
 
     var svcs=getServices();
-    var added=0;var skipped=0;var refreshed=0;
+    var importedById=new Map(svcs.filter(function(service){
+      return String(service.provId)===String(provId);
+    }).map(function(service){return [String(service.svcId),service];}));
+    var existingLocalIds=new Set(svcs.map(function(service){return String(service.id);}));
     var ts=Date.now();
-
-    // Sort selectedArr by provider order
-    var provServices=p.services||[];
-    selectedArr.sort(function(a,b){
-      var ia=provServices.findIndex(function(x){return String(x.service||x.id||'')===String(a);});
-      var ib=provServices.findIndex(function(x){return String(x.service||x.id||'')===String(b);});
-      return ia-ib;
-    });
-
-    // Build new services in provider order
+    var movedIds=new Set();
+    var front=[];
     var newSvcs=[];
-    selectedArr.forEach(function(svcId){
-      var svcIdStr=String(svcId);
-      var s=provServices.find(function(x){
-        return String(x.service||x.id||'')===svcIdStr;
-      });
-      if(!s){skipped++;return;}
-      // Already imported — don't add a duplicate, but do refresh its
-      // cancel/refill capability from the provider in case that changed
-      // (or is only now being captured for a service imported before this
-      // field existed).
-      var existing=svcs.find(function(x){return String(x.svcId)===svcIdStr&&x.provId===provId;});
+    selectedArr.forEach(function(s){
+      var svcIdStr=String(s.service||s.id);
+      var existing=importedById.get(svcIdStr);
       if(existing){
-        var newCancel=qiTruthy(s.cancel),newRefill=qiTruthy(s.refill);
-        if(existing.cancel!==newCancel||existing.refill!==newRefill) refreshed++;
-        existing.cancel=newCancel;
-        existing.refill=newRefill;
-        skipped++;return;
+        existing.cancel=qiTruthy(s.cancel);
+        existing.refill=qiTruthy(s.refill);
+        movedIds.add(String(existing.id));
+        front.push(existing);
+        return;
       }
       var rate=parseFloat(s.rate||s.price||s.rate_per_1000||0);
       var myRate=parseFloat((rate*(1+markup/100)).toFixed(4));
@@ -4661,8 +4633,9 @@ function qiImportSelected(){
         else if(sn.indexOf('twitter')>-1) assignedCat='Twitter';
         else assignedCat=s.category||'Other';
       }
-      newSvcs.push({
-        id:ts+(added++),
+      while(existingLocalIds.has(String(ts))) ts++;
+      var imported={
+        id:ts++,
         svcId:svcIdStr,
         name:s.name,
         category:assignedCat,
@@ -4679,33 +4652,27 @@ function qiImportSelected(){
         refill:qiTruthy(s.refill),
         active:true,
         importedAt:new Date().toISOString()
-      });
+      };
+      newSvcs.push(imported);
+      front.push(imported);
     });
 
-    if(added===0){
-      if(refreshed>0){
-        saveServices(svcs);
-        syncServicesToPanel(svcs);
-        rSvcs();
-        toast('✅ Refreshed cancel/refill support on '+refreshed+' already-imported service(s)','s');
-      } else {
-        toast('⚠️ '+skipped+' services already imported or not found','w');
-      }
-      return;
+    var added=newSvcs.length;
+    var moved=movedIds.size;
+    svcs=front.concat(svcs.filter(function(service){return !movedIds.has(String(service.id));})).slice(0,MAX_SERVICES);
+    if(added){
+      p.margin=markup;
+      saveProvs();
     }
-
-    // Merge: new (provider order) at TOP, existing below, max MAX_SERVICES
-    svcs=newSvcs.concat(svcs);
-    if(svcs.length>MAX_SERVICES){
-      svcs=svcs.slice(0,MAX_SERVICES);
-    }
-
-    saveServices(svcs);
     syncServicesToPanel(svcs);
     _qiSelected=new Set();
     cm('m-quick-import');
     rSvcs();
-    toast('✅ Imported '+added+' services! (+'+markup+'% markup)','s');
+    var messages=[];
+    if(added) messages.push('Imported '+added+' new service(s)');
+    if(moved) messages.push('Moved '+moved+' re-imported service(s) to the top');
+    toast(messages.join(' · '),'s');
+    if(!added) return;
     addNotif('Imported '+added+' services from '+p.name,'success');
 
     // Best-effort Telegram + Facebook broadcast — reuses the existing notify
