@@ -15,7 +15,7 @@
 
 const SITE = 'https://www.afghanfollowers.online';
 const { getAuth } = require('./_auth');
-const { positiveRate } = require('./_provider-prices');
+const { positiveRate, RELIABLE_SMM_URL, normalizeProviderService } = require('./_provider-prices');
 const { resolveOrderProvider } = require('./_order-provider');
 const { dbHeaders, DB_SERVICE_KEY, API_BASE, fetchInternal, logSystemError, notifyAdminBot, resolveAdminBot } = require('./_dbkey');
 const { dispatchFingerprint, isPermanentDispatchError, sameFailure, dispatchAlertKey } = require('./_dispatch-errors');
@@ -1901,7 +1901,23 @@ async function runProviderPriceSync(mode, requestedProvider = null) {
   }
   const observations = [];
   const failed = [];
-  await Promise.all([...imported].map(async ([providerId, serviceIds]) => {
+  let feed;
+  if (mode === 'automatic') {
+    const provider = providers.find(p => p?.url === RELIABLE_SMM_URL || p?.url === RELIABLE_SMM_URL + '/');
+    if (!provider?.id || !provider.key) {
+      return { ok:false, error:'ReliableSMM URL and API key must be saved on the server' };
+    }
+    const { services } = await fetchProviderServices(RELIABLE_SMM_URL, provider.key);
+    const normalized = (services || []).map(normalizeProviderService).filter(Boolean);
+    if (!normalized.length) return { ok:false, error:'ReliableSMM did not return valid services' };
+    const configuredMargin = Number(provider.margin ?? 20);
+    const markup = Number.isFinite(configuredMargin) && configuredMargin > -100 ? configuredMargin : 20;
+    feed = { id: provider.id, name: 'ReliableSMM', markup, services: normalized };
+    const serviceIds = imported.get(String(provider.id));
+    for (const [serviceId, , , rate] of normalized) {
+      if (serviceIds?.has(serviceId)) observations.push([String(provider.id), serviceId, rate, markup]);
+    }
+  } else await Promise.all([...imported].map(async ([providerId, serviceIds]) => {
     const provider = resolveOrderProvider(providers, providerId);
     const name = String(provider?.name || providerId).slice(0, 100);
     if (!provider?.url || !provider.key) {
@@ -1925,7 +1941,7 @@ async function runProviderPriceSync(mode, requestedProvider = null) {
     }
     if (!matched) failed.push(name + ': no matching service IDs with valid rates');
   }));
-  return callDb({ action: 'provider_price_apply', mode, startedAt, observations, failed, providerId: requestedProvider });
+  return callDb({ action: 'provider_price_apply', mode, startedAt, observations, failed, feed, providerId: feed?.id ?? requestedProvider });
 }
 
 function medianPrice(services, filterByIds) {

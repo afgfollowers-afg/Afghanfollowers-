@@ -1,5 +1,5 @@
 const { randomUUID } = require('node:crypto');
-const { priceUpdates } = require('./_provider-prices');
+const { priceUpdates, syncReliableCatalog } = require('./_provider-prices');
 // Vercel Serverless Function — Real persistent cross-device sync via JSONBin.io
 // Uses TWO bins (JSONBin free plan caps each record at 100KB):
 //  - Main bin (JSONBIN_BIN_ID): smm_users, smm_orders, smm_tickets
@@ -192,16 +192,26 @@ async function providerPriceAction(req, body) {
       const lastObserved = config.lastObserved || {};
       const fresh = body.observations.filter(([providerId]) => (lastObserved[providerId] || 0) <= body.startedAt);
       const { rows, changes } = priceUpdates(catalog, fresh);
+      let catalogSync;
+      if (body.mode === 'automatic' && body.feed) {
+        const snapshot = record.reliable_smm_snapshot_gz ? base64ToObj(record.reliable_smm_snapshot_gz) : null;
+        if (snapshot?.observedAt >= body.startedAt) return { status: 200, body: { ok: true, skipped: true } };
+        catalogSync = syncReliableCatalog(rows, body.feed, snapshot, body.startedAt);
+        record.reliable_smm_snapshot_gz = gzipToBase64(catalogSync.snapshot);
+      }
       if (body.mode === 'manual') syncedCatalog = rows;
       for (const [providerId] of fresh) lastObserved[providerId] = body.startedAt;
       config.lastObserved = lastObserved;
       const run = { at: new Date().toISOString(), startedAt: body.startedAt, mode: body.mode,
-        providerId: body.providerId ?? null, matched: fresh.length, changed: changes.length, failed: body.failed };
+        providerId: body.providerId ?? null, matched: fresh.length, changed: changes.length, failed: body.failed,
+        imported: catalogSync?.added ?? 0, metadataChanged: catalogSync?.metadataChanged ?? 0 };
 
       config.lastRun = run;
-      if (changes.length) {
-        record.svc_gz = gzipToBase64(rows);
+      if (changes.length || catalogSync?.added || catalogSync?.reordered) {
+        record.svc_gz = gzipToBase64(catalogSync?.rows ?? rows);
         delete record.smm_svc;
+      }
+      if (changes.length) {
         history.unshift(...changes.map(change => ({ ...change, at: run.at, mode: run.mode })));
         history.length = Math.min(history.length, 1000);
         record.provider_price_audit_gz = gzipToBase64(history);

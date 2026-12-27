@@ -24,4 +24,4 @@ jobs:
           curl --fail --silent --show-error --max-time 65 \
             -H "Authorization: Bearer $token" \
             'https://www.afghanfollowers.online/api/sync-orders?job=provider-prices' |
-            jq -e 'select(.ok == true) | {ok, skipped: (.skipped // false), updated: (.lastRun.changed // 0)}'
+            jq -e 'select(.ok == true) | {ok, skipped: (.skipped // false), updated: (.lastRun.changed // 0), imported: (.lastRun.imported // 0), metadataUpdated: (.lastRun.metadataChanged // 0)}'
